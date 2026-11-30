@@ -65,6 +65,11 @@ export interface MeridianSettings {
    */
   cvpManagedExcludedProfiles?: string[]
   /**
+   * Whether unpinned plain Claude work without `x-meridian-cybersec-preservation`
+   * keeps off the profiles managed-excluded as `cybersec-preserved`. Unset is on.
+   */
+  cybersecPreservationDefault?: boolean
+  /**
    * Profiles held out of rotation by a supervisor, for a measured run: no
    * unpinned work, failover or warm reaches them, but a request pinned with
    * `x-meridian-profile` is served there. Written through
@@ -216,6 +221,11 @@ export type ChatGptFeatureSettings = {
   freeSeatOrder?: string
   /** Seat id (accountUserId) -> hours between renewals, overriding the default for that seat. */
   seatRenewalHours?: Record<string, number>
+  /** Banked reset auto-redeem; see ResetAutoRedeemSettings in proxy/chatgpt/resetPolicy.ts. */
+  resetAutoRedeem?: boolean
+  resetNearEmptyPoints?: number
+  resetSafetyMarginHours?: number
+  resetAskAheadHours?: number
 }
 
 /**

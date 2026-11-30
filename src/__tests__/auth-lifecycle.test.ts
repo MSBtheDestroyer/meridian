@@ -186,9 +186,12 @@ describe("authLifecycleLoggedOut", () => {
     expect(authLifecycleLoggedOut(refusedGrant(), T0 + 3 * HOUR, T0)).toBe(false)
   })
 
-  test("it is once the access token has run out, or when its expiry is unknown", () => {
-    expect(authLifecycleLoggedOut(refusedGrant(), T0 - 1, T0)).toBe(true)
-    expect(authLifecycleLoggedOut(refusedGrant(), undefined, T0)).toBe(true)
+  test.each([T0 - 1, T0])("a refused renewal is logged out when the access token has expired at %i", (expiry) => {
+    expect(authLifecycleLoggedOut(refusedGrant(), expiry, T0)).toBe(true)
+  })
+
+  test("a refused renewal does not prove logout when the access token expiry is unknown", () => {
+    expect(authLifecycleLoggedOut(refusedGrant(), undefined, T0)).toBe(false)
   })
 
   test("a cleared credential is logged out whatever its stored expiry says", () => {
@@ -494,6 +497,18 @@ describe("refreshOAuthToken feeds the record", () => {
     respond(400, JSON.stringify({ error: "invalid_grant" }), () => rotate("rt-rotated-by-claude-code"))
     expect(await refreshOAuthToken(store)).toBe(false)
     await settleAuthLifecycleWrites()
+    expect(authLifecycleFor(store.refreshKey)).toBeUndefined()
+  })
+
+  test("a stale positive read cannot confirm logout after an external rotation", async () => {
+    const { store, rotate } = keyedStore("rt-1")
+    const cached = { claudeAiOauth: { accessToken: "a", refreshToken: "rt-1", expiresAt: Date.now() } }
+    const cachedStore = { ...store, async read() { return cached }, readAuthoritative: store.read }
+    respond(400, JSON.stringify({ error: "invalid_grant" }), () => rotate("rt-rotated-by-claude-code"))
+
+    expect(await refreshOAuthToken(cachedStore)).toBe(false)
+    await settleAuthLifecycleWrites()
+
     expect(authLifecycleFor(store.refreshKey)).toBeUndefined()
   })
 

@@ -304,8 +304,7 @@ describe("banked resets on the card", () => {
   })
 
   it("prefers the credit list's count and lists one expiry per reset, soonest first", () => {
-    const credit = (expiresAt: number | null) => ({ id: null, status: "available", expiresAt, grantedAt: null, resetType: null, title: null })
-    const credits = [credit(NOW + 11), credit(null), credit(NOW + 3)]
+    const credits = [{ status: "available", expiresAt: NOW + 11 }, { status: "available", expiresAt: null }, { status: "available", expiresAt: NOW + 3 }]
     expect(chatGptResetsView(resets({ availableCount: 1, listedCount: 3, credits }))).toEqual({ available: 3, expiresAt: [NOW + 3, NOW + 11, null] })
     expect(chatGptResetsView(resets({ listedCount: 2, credits }))).toEqual({ available: 2, expiresAt: [NOW + 3, NOW + 11] })
     expect(chatGptResetsView(resets({ listedCount: 2, credits: [credits[2]!] }))).toEqual({ available: 2, expiresAt: [NOW + 3, null] })
@@ -428,10 +427,7 @@ describe("list entries", () => {
       entry("user-a__ws-aaaaaa", {
         fetchedAt: NOW - 20_000,
         workspaceName: "Acme Workspace",
-        resetCredits: {
-          availableCount: 1, applicableAvailableCount: 0, listedCount: 1, error: null,
-          credits: [{ id: "RateLimitResetCredit_a", status: "available", expiresAt: NOW + 13 * 86_400_000, grantedAt: NOW - 86_400_000, resetType: "codex_rate_limits", title: "Rate limit reset" }],
-        },
+        resetCredits: { availableCount: 1, applicableAvailableCount: 0, listedCount: 1, credits: [{ status: "available", expiresAt: NOW + 13 * 86_400_000 }], error: null },
       }),
       entry("user-b__ws-bbbbbb", { error: "token_expired", failure: { reason: "token_expired", consecutiveFailures: 3, lastFailureAt: NOW - 5_000 } }),
       entry("user-c__ws-cccccc", { error: "unauthorized" }),
@@ -453,9 +449,11 @@ describe("list entries", () => {
       lastSuccessAt: NOW - 20_000, lastCheckedAt: NOW - 20_000,
     })
     expect(a!.removal).toContain("account 1")
-    // An expired token behind a quota mark cannot serve, and says so.
-    expect(b).toMatchObject({ loggedIn: false, tokenState: "expired", unavailable: "quota_exhausted", resets: null, organizationName: null, lastSuccessAt: null, lastCheckedAt: NOW - 5_000 })
-    expect(c).toMatchObject({ loggedIn: false, tokenState: "refused", resets: null })
+    expect(a).toMatchObject({ loginState: "authenticated" })
+    // An expired token is the next renewal's to replace, not a lost sign-in:
+    // the list states it unverified, and the boolean does not claim a logout.
+    expect(b).toMatchObject({ loginState: "unverified", loggedIn: null, tokenState: "expired", unavailable: "quota_exhausted", resets: null, organizationName: null, lastSuccessAt: null, lastCheckedAt: NOW - 5_000 })
+    expect(c).toMatchObject({ loginState: "needs_login", loggedIn: false, tokenState: "refused", resets: null })
     expect(b).not.toHaveProperty("aliases")
   })
 
@@ -486,6 +484,21 @@ describe("a seat's login lifecycle", () => {
   it("does not call an expired access token a lost sign-in", () => {
     tokenState = { unavailable: "expired" }
     expect(surface.listEntries()[0]!.firstUnauthedAt).toBeNull()
+  })
+
+  // The canonical state the list shares with Claude profiles; the boolean
+  // stays true or false where the state is one, and null where it is not.
+  it.each([
+    [null, "ok", "authenticated", true],
+    ["quota_exhausted", "ok", "authenticated", true],
+    ["no_token", "no_token", "needs_login", false],
+    ["requires_reauth", "requires_reauth", "needs_login", false],
+    ["expired", "expired", "unverified", null],
+    ["unknown", "unknown", "unverified", null],
+  ] as const)("lists a seat unavailable as %s with token %s as %s", (unavailable, token, loginState, loggedIn) => {
+    tokenState = { unavailable }
+    expect(surface.listEntries()[0]).toMatchObject({ tokenState: token, loginState, loggedIn })
+    expect(surface.loginState(SEAT_ID)).toBe(loginState)
   })
 })
 

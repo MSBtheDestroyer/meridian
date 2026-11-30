@@ -3,14 +3,17 @@ installModelsMock(() => syntheticClaudeBoundary)
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { createServer } from "node:http"
-import { tmpdir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
+import type { ProfileConfig } from "../proxy/profiles"
+import type { CredentialStore } from "../proxy/tokenRefresh"
 import { DEFAULT_PROXY_CONFIG, type ProxyInstance } from "../proxy/types"
 
 const { createProxyServer, startProxyServer } = await import("../proxy/server")
 const { runCli } = await import("../../bin/cli")
 const { enableDiskProfileDiscovery, invalidateDiskProfileCache, resetDiskProfileDiscovery } = await import("../proxy/profiles")
-const { setCredentialStorePlatformForTests } = await import("../proxy/tokenRefresh")
+const tokens = await import("../proxy/tokenRefresh")
+const { setCredentialStorePlatformForTests } = tokens
 const models = await import("../proxy/models")
 
 const stubStart = (onStart: () => void) => async (): Promise<ProxyInstance> => {
@@ -106,35 +109,44 @@ describe("proxy async ops", () => {
   // proxy-health-degraded.test.ts — needs mock.module before server import
 
   it("keeps CLI missing-binary warning behavior", async () => {
-    const errors: string[] = []
-    const originalError = console.error
-    console.error = (...args: any[]) => {
-      errors.push(args.join(" "))
-    }
-
+    const warn = spyOn(console, "error").mockImplementation(() => {})
     let startCalled = 0
     try {
-      await runCli(
-        async () => {
-          startCalled += 1
-          const { EventEmitter } = await import("events")
-          return { server: new EventEmitter(), config: {}, close: async () => {} } as any
-        },
-        // Simulate the auth-status check throwing — same scenario as before
-        // (binary missing / spawn error). The injection point moved from
-        // `runExec` to `runAuthCheck` after #478, but the assertion is the
-        // same: when the check fails, the warning fires and the proxy still
-        // starts. Test name kept stable.
-        (async () => {
-          throw new Error("spawn ENOENT")
-        }) as any
-      )
+      await runCli(stubStart(() => { startCalled++ }), async () => { throw new Error("spawn ENOENT") })
+      expect(startCalled).toBe(1)
+      const stderr = warn.mock.calls.flat().join("\n")
+      expect(stderr).toContain("Could not verify Claude auth status")
+      expect(stderr).not.toContain("claude login")
     } finally {
-      console.error = originalError
+      warn.mockRestore()
     }
+  })
 
-    expect(startCalled).toBe(1)
-    expect(errors.some((line) => line.includes("Could not verify Claude auth status"))).toBe(true)
+  it.skipIf(process.platform === "win32").each([
+    ["offline with a negative JSON answer", '{"loggedIn":false}', "API Error: Can't reach the API server (ENOTFOUND)", 1, "Cannot reach Claude provider", false],
+    ["invalid status payload", '{"loggedIn":"false","subscriptionType":"max"}', "", 0, "Could not verify Claude auth status", false],
+    ["explicit logout", '{"loggedIn":false}', "", 1, "Not logged in to Claude", true],
+  ] as const)("handles CLI startup preflight for %s", async (_case, stdout, stderr, code, message, needsLogin) => {
+    const executable = join(configDir, "fixture-claude")
+    writeFileSync(executable, `#!/bin/sh\nprintf '%s\\n' '${stdout}'\nprintf '%s\\n' "${stderr}" >&2\nexit ${code}\n`, { mode: 0o700 })
+    const resolver = spyOn(models, "resolveClaudeExecutableAsync").mockResolvedValue(executable)
+    const warn = spyOn(console, "error").mockImplementation(() => {})
+    const stopped = new Error("CLI chose to exit")
+    const exit = spyOn(process, "exit").mockImplementation(() => { throw stopped })
+    let started = false
+    try {
+      await runCli(stubStart(() => { started = true })).catch(error => { if (error !== stopped) throw error })
+      const warning = warn.mock.calls.flat().join("\n")
+      expect(warning).toContain(message)
+      expect(warning.includes("claude login")).toBe(needsLogin)
+      expect(warning).not.toContain("ENOTFOUND")
+      expect(exit.mock.calls).toEqual(needsLogin ? [[1]] : [])
+      expect(started).toBe(!needsLogin)
+    } finally {
+      exit.mockRestore()
+      warn.mockRestore()
+      resolver.mockRestore()
+    }
   })
 
   it("skips the CLI pre-flight auth check when profiles are configured", async () => {
@@ -210,5 +222,160 @@ describe("proxy async ops", () => {
       setCredentialStorePlatformForTests(null)
       await proxy?.close()
     }
+  })
+
+  describe("default credential maintenance", () => {
+    interface MaintenanceFixture {
+      readonly reads: readonly string[]
+      readonly schedulerStarts: ReadonlyArray<Parameters<typeof tokens.startBackgroundRefresh>>
+      readonly start: (profiles?: ProfileConfig[]) => Promise<void>
+      readonly tick: () => Promise<void>
+    }
+
+    function writeProfiles(profiles: ProfileConfig[]): void {
+      writeFileSync(join(configDir, "profiles.json"), JSON.stringify(profiles))
+      invalidateDiskProfileCache()
+    }
+
+    async function observeMaintenance(
+      platform: NodeJS.Platform,
+      run: (fixture: MaintenanceFixture) => Promise<void>,
+    ): Promise<void> {
+      const reads: string[] = []
+      const profileTicks: Array<() => void> = []
+      const defaultDir = join(homedir(), ".claude")
+      function storeFor(dir?: string): CredentialStore {
+        const key = !dir || dir === defaultDir ? "bare" : "named"
+        return {
+          refreshKey: key,
+          async read() { reads.push(key); return null },
+          async write() { throw new Error("Maintenance fixture must not write credentials") },
+        }
+      }
+
+      const realEnsure = tokens.ensureFreshToken
+      const factory = spyOn(tokens, "createPlatformCredentialStore").mockImplementation(opts => storeFor(opts?.claudeConfigDir))
+      const scheduler = spyOn(tokens, "startBackgroundRefresh").mockImplementation(() => undefined)
+      const sweep = spyOn(tokens, "ensureFreshToken").mockImplementation((store = storeFor(), ...args) => realEnsure(store, ...args))
+      const refuseNetwork = () => { throw new Error("Maintenance fixture must not fetch") }
+      const network = spyOn(globalThis, "fetch").mockImplementation(Object.assign(refuseNetwork, { preconnect: refuseNetwork }))
+      const setRealInterval = globalThis.setInterval
+      const interval = spyOn(globalThis, "setInterval").mockImplementation((...[callback, delay, ...args]: Parameters<typeof setRealInterval>) => {
+        if (delay === 45_000) profileTicks.push(() => callback(...args))
+        return setRealInterval(callback, delay, ...args)
+      })
+      setCredentialStorePlatformForTests(platform)
+      enableDiskProfileDiscovery()
+
+      const proxies: ProxyInstance[] = []
+      try {
+        await run({
+          reads,
+          get schedulerStarts() { return scheduler.mock.calls },
+          async start(profiles) {
+            proxies.push(await startProxyServer({ port: 0, host: "127.0.0.1", silent: true, profiles }))
+          },
+          async tick() {
+            reads.length = 0
+            for (const tick of profileTicks) tick()
+            await new Promise<void>(resolve => setImmediate(resolve))
+          },
+        })
+        expect(network).not.toHaveBeenCalled()
+      } finally {
+        try { await Promise.all(proxies.map(proxy => proxy.close())) } finally {
+          setCredentialStorePlatformForTests(null)
+          interval.mockRestore()
+          network.mockRestore()
+          sweep.mockRestore()
+          scheduler.mockRestore()
+          factory.mockRestore()
+        }
+      }
+    }
+
+    it.each([
+      { profile: "named", expected: "named" },
+      { profile: "bare", expected: "bare" },
+      { profile: "explicit default dir", expected: "bare" },
+      { profile: "none", expected: "bare" },
+    ] as const)("uses only the profile sweep at macOS startup with $profile profiles", async ({ profile, expected }) => {
+      const dir = profile === "named" ? join(configDir, "named")
+        : profile === "explicit default dir" ? join(homedir(), ".claude") : undefined
+      writeProfiles(profile === "none" ? [] : [{ id: "p", claudeConfigDir: dir }])
+      await observeMaintenance("darwin", async fixture => {
+        await fixture.start()
+        expect(fixture.reads).toEqual([expected])
+        expect(fixture.schedulerStarts).toEqual([])
+      })
+    })
+
+    it.each(["api", "oauth-token"] as const)("maintains the bare macOS store for a %s profile without overrides", async type => {
+      await observeMaintenance("darwin", async fixture => {
+        await fixture.start([{ id: "fallback", type }])
+        expect(fixture.reads).toEqual(["bare"])
+        await fixture.tick()
+        expect(fixture.reads).toEqual(["bare"])
+      })
+    })
+
+    it("does not read the bare macOS store for profiles with auth overrides", async () => {
+      await observeMaintenance("darwin", async fixture => {
+        await fixture.start([
+          { id: "api", type: "api", apiKey: "fixture-key" },
+          { id: "base-url", type: "api", baseUrl: "https://example.invalid" },
+          { id: "setup-token", type: "oauth-token", oauthToken: "fixture-token" },
+          { id: "named", claudeConfigDir: join(configDir, "named") },
+        ])
+        expect(fixture.reads).toEqual(["named"])
+      })
+    })
+
+    it("does not poll the bare macOS store again for fallback profiles when a Max profile already uses it", async () => {
+      await observeMaintenance("darwin", async fixture => {
+        await fixture.start([
+          { id: "api-fallback", type: "api" },
+          { id: "max", claudeConfigDir: join(homedir(), ".claude") },
+          { id: "token-fallback", type: "oauth-token" },
+        ])
+        expect(fixture.reads).toEqual(["bare"])
+      })
+    })
+
+    it("keeps the default scheduler as well as the profile sweep on Linux", async () => {
+      await observeMaintenance("linux", async fixture => {
+        await fixture.start([
+          { id: "named", claudeConfigDir: join(configDir, "named") },
+          { id: "fallback", type: "api" },
+        ])
+        expect(fixture.schedulerStarts).toEqual([[]])
+        expect(fixture.reads).toEqual(["named"])
+      })
+    })
+
+    it("stops reading the bare macOS store after adding a named profile and resumes after removal", async () => {
+      writeProfiles([])
+      await observeMaintenance("darwin", async fixture => {
+        await fixture.start()
+        writeProfiles([{ id: "p", claudeConfigDir: join(configDir, "named") }])
+        await fixture.tick()
+        expect(fixture.reads).toEqual(["named"])
+
+        writeProfiles([])
+        await fixture.tick()
+        expect(fixture.reads).toEqual(["bare"])
+      })
+    })
+
+    it("maintains each macOS listener's own profiles without a shared default scheduler", async () => {
+      writeProfiles([])
+      await observeMaintenance("darwin", async fixture => {
+        await fixture.start()
+        await fixture.start([{ id: "named", claudeConfigDir: join(configDir, "named") }])
+        await fixture.tick()
+        expect(fixture.reads).toEqual(["bare", "named"])
+        expect(fixture.schedulerStarts).toEqual([])
+      })
+    })
   })
 })

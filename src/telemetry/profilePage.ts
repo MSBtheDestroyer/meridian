@@ -10,6 +10,7 @@ import { reorderClientJs, reorderCss, reorderLiveRegionHtml } from "./profileOrd
 import { PROVIDERS_NONE_SHOWN_HTML, profileProvidersCss, profileProvidersJs } from "./profileProviders"
 import { LOGIN_STATES_NONE_SHOWN_HTML, profileLoginStatesCss, profileLoginStatesJs } from "./profileLoginStates"
 import { freeResetOutcomeText, freeResetView } from "./freeResets"
+import { chatGptRedeemOutcomeText, chatGptResetCardView } from "./chatGptResets"
 import { isUnusableJs } from "./profileSpent"
 import { WINDOW_LABELS } from "./profileUsage"
 import { domPatchJs } from "./domPatch"
@@ -168,6 +169,7 @@ export const profilePageHtml = `<!DOCTYPE html>
   .badge-active { background: rgba(var(--brand-rgb, 88,166,255),0.15); color: var(--brand-bright, var(--accent)); }
   .badge-type { background: var(--bg); color: var(--muted); border: 1px solid var(--border); }
   .badge-needs-login { background: rgba(248,81,73,0.12); color: var(--red); border: 1px solid rgba(248,81,73,0.35); }
+  .badge-unreachable { background: rgba(var(--yellow-rgb),0.12); color: var(--yellow); border: 1px solid rgba(var(--yellow-rgb),0.35); }
   .badge-spent { background: rgba(248,81,73,0.15); color: var(--red); border: 1px solid rgba(248,81,73,0.35); }
   .spent-note { margin: 10px 0; padding: 10px 14px; border-radius: 8px; font-size: 12px; line-height: 1.5;
     background: rgba(248,81,73,0.08); border: 1px solid rgba(248,81,73,0.3); color: var(--text);
@@ -566,6 +568,9 @@ ${isUnusableJs}
 // Shared with / (freeResets.ts), so both pages count an account's resets alike.
 var freeResetView = ${freeResetView.toString()};
 var freeResetOutcomeText = ${freeResetOutcomeText.toString()};
+// A ChatGPT seat's banked resets on its card (chatGptResets.ts).
+var chatGptResetCardView = ${chatGptResetCardView.toString()};
+var chatGptRedeemOutcomeText = ${chatGptRedeemOutcomeText.toString()};
 
 ${reorderClientJs}
 ${profileProvidersJs}
@@ -859,7 +864,7 @@ function renderRenewalRow(p) {
   var own = typeof p.renewalHours === 'number';
   return '<div class="cmd-row"><span class="cmd-label">Renew every:</span> '
     + '<input class="login-input renewal-hours" type="number" min="6" max="240" step="1" placeholder="default" ' + PROFILE_INPUT_ATTRS
-    + ' data-profile="' + attr(p.id) + '" aria-label="Renewal interval of ' + attr(p.id) + ' in hours" value="' + (own ? attr(p.renewalHours) : '') + '"> hours '
+    + ' data-profile="' + attr(p.id) + '" aria-label="Renewal interval of ' + attr(p.id) + ' in hours" value="' + (own ? attr(p.renewalHours) : '') + '"><span class="cmd-label">hours</span> '
     + '<button class="switch-btn" style="margin-top:0" data-profile="' + attr(p.id) + '" onclick="saveSeatRenewal(this, false)">Save</button>'
     + (own ? ' <button class="switch-btn" style="margin-top:0" data-profile="' + attr(p.id) + '" onclick="saveSeatRenewal(this, true)">Use default</button>' : '')
     + '<span class="cmd-note">How long after its token was issued Meridian renews this seat, 6 to 240 hours. Empty renews on the token\\u2019s 8th day.</span>'
@@ -1217,6 +1222,36 @@ function renderUsageSection(profileQuota, p) {
     + (cards ? '<div class="usage-grid">' + cards + '</div>' : '')
     + extraBlock
     + renderFreeResets(resets, p)
+    + (chatgpt ? renderChatGptResets(p) : '')
+    + '</div>';
+}
+
+// A seat's banked resets with its redeem, which spends the soonest-expiring
+// one after an in-page confirmation naming that expiry. Its outcome stays in
+// the block for two minutes, as a Claude reset's does.
+function renderChatGptResets(p) {
+  var view = chatGptResetCardView(p.resets, chatGptOwnerInfo && chatGptOwnerInfo.mode);
+  if (!view) return '';
+  var outcome = resetOutcomes[p.id];
+  if (outcome && (Date.now() - outcome.at > 120000 || outcome.kind !== 'chatgpt')) outcome = null;
+  var expiry = view.nextExpiresAt === null ? null : new Date(view.nextExpiresAt).toLocaleString();
+  var note = view.available === 0 ? 'none banked'
+    : expiry ? 'soonest expires ' + expiry : 'expiry unknown';
+  var button = view.available > 0
+    ? '<button type="button" class="switch-btn reset-btn" data-profile="' + attr(p.id) + '" data-name="' + attr(p.label || p.id)
+      + '" data-expiry="' + attr(expiry || '') + '" data-available="' + view.available + '" onclick="redeemChatGptReset(this)"'
+      + (view.redeemable && !redeemingReset ? '' : ' disabled') + (view.reason ? ' title="' + attr(view.reason) + '"' : '')
+      + '>Redeem closest-expiring reset</button>'
+    : '';
+  return '<div class="usage-extra free-resets' + (view.redeemable ? '' : ' held') + '" title="' + attr(view.available + ' banked reset' + (view.available === 1 ? '' : 's') + (view.reason ? '. ' + view.reason : '')) + '">'
+    +   '<div class="usage-extra-row">'
+    +     '<span class="usage-label">Banked resets</span>'
+    +     '<span class="usage-pct">' + esc(String(view.available)) + '</span>'
+    +   '</div>'
+    +   '<div class="usage-extra-row" style="margin-top:4px">'
+    +     '<span class="usage-note">' + esc(note) + '</span>' + button
+    +   '</div>'
+    +   (outcome ? '<div class="usage-note reset-outcome' + (outcome.ok ? '' : ' err') + '" role="status">' + esc(outcome.text) + '</div>' : '')
     + '</div>';
 }
 
@@ -1226,7 +1261,7 @@ function renderUsageSection(profileQuota, p) {
 // A redeem's outcome stays in the block of the kind it was for.
 function renderFreeResets(resets, p) {
   var outcome = resetOutcomes[p.id];
-  if (outcome && Date.now() - outcome.at > 120000) outcome = null;
+  if (outcome && (Date.now() - outcome.at > 120000 || outcome.kind === 'chatgpt')) outcome = null;
   function said(label) {
     return '<div class="usage-note reset-outcome' + (outcome.ok ? '' : ' err') + '" role="status">' + esc(label + ': ' + outcome.text) + '</div>';
   }
@@ -1324,7 +1359,7 @@ function render(data, quotaData, viewOnly) {
   loginStateById = Object.create(null);
   var loginStates = slots.map(function (s) {
     var p = s.item;
-    var state = meridianLoginStates.stateOf({ loggedIn: p.loggedIn, error: (quotaById[p.id] || {}).error, renewalRequiredSoon: !!p.renewalRequiredSoon });
+    var state = meridianLoginStates.stateOf({ loginState: p.loginState, error: meridianLoginStates.quotaError(quotaById[p.id]), renewalRequiredSoon: !!p.renewalRequiredSoon });
     loginStateById[p.id] = state;
     return state;
   });
@@ -1360,7 +1395,7 @@ function render(data, quotaData, viewOnly) {
     // Per profile rather than against data.activeProfile: an instance serving
     // both providers has an active Claude account AND an active ChatGPT seat.
     const isActive = !!p.isActive;
-    const needsLogin = isUnusable({ loggedIn: p.loggedIn, error: (quotaById[p.id] || {}).error });
+    const needsLogin = isUnusable(p);
     const update = meridianCardStatus.updateOf(p, lastProfilesRequestedAt);
     if (update && update.state === 'updating') anyUpdating = true;
     const nameLink = '<a class="profile-name" href="#' + attr(encodeURIComponent(p.id)) + '" title="Link to this profile">' + esc(p.id) + '</a>';
@@ -1402,7 +1437,7 @@ function render(data, quotaData, viewOnly) {
           + (editingProfile === p.id ? '<div class="profile-row-actions">' + renderProfileRename(p) + '</div>' : '')
           + feedback + loginHtml
           + tableDetails('account', p.id, 'Account details', '<div class="profile-details">' + factRows(profileFacts(p)) + '</div>'
-            + (p.loggedIn ? '' : renderAccessNote(p)) + renderLoginRows(p, true)
+            + (needsLogin ? renderAccessNote(p) : '') + renderLoginRows(p, true)
             + renderUsageSection(q, p)) + '</div>'
       });
       continue;
@@ -1425,6 +1460,8 @@ function render(data, quotaData, viewOnly) {
       if (needsLogin) {
         var access = profileAccessHelp(p);
         html += '<span class="profile-badge badge-needs-login" title="' + esc(access.summary) + '">' + esc(access.pill) + '</span>';
+      } else if (loginStateById[p.id] === 'provider-unreachable') {
+        html += '<span class="profile-badge badge-unreachable" title="' + esc(meridianLoginStates.unreachableTitle(p.loginState)) + '">cannot reach the provider</span>';
       }
       html += duplicate;
       html += renderSpentBadge((quotaById[p.id] || {}).spent, p);
@@ -1441,7 +1478,7 @@ function render(data, quotaData, viewOnly) {
 
     html += '<div class="profile-details">' + factRows(profileFacts(p)) + '</div>';
 
-    if (!p.loggedIn) html += renderAccessNote(p);
+    if (needsLogin) html += renderAccessNote(p);
 
     html += renderLoginRows(p);
 
@@ -2726,6 +2763,37 @@ async function redeemFreeReset(button) {
   redeemingReset = null;
   var outcome = freeResetOutcomeText(status, data, labelForWindow);
   resetOutcomes[id] = { ok: outcome.ok, text: outcome.text, at: Date.now(), kind: kind, label: button.getAttribute('data-label') };
+  await refresh();
+}
+
+async function redeemChatGptReset(button) {
+  if (redeemingReset) return;
+  var id = button.getAttribute('data-profile');
+  var expiry = button.getAttribute('data-expiry');
+  var after = Math.max(0, (Number(button.getAttribute('data-available')) || 0) - 1);
+  var go = await meridianDialog.ask({
+    title: 'Redeem a banked reset on ' + button.getAttribute('data-name') + ' now?',
+    message: 'This spends the reset that expires soonest' + (expiry ? ' (' + expiry + ')' : '')
+      + '. ChatGPT clears this seat\u2019s usage windows right away; its renewal date stays as it is. It cannot be undone.',
+    note: after + ' banked reset' + (after === 1 ? '' : 's') + ' would be left.',
+    confirmText: 'Redeem reset',
+    danger: true
+  });
+  if (!go) return;
+  redeemingReset = id;
+  button.disabled = true;
+  button.textContent = 'Redeeming\u2026';
+  var status = 0, data = null;
+  try {
+    var res = await fetch('/profiles/' + encodeURIComponent(id) + '/chatgpt-resets/redeem', { method: 'POST' });
+    status = res.status;
+    try { data = await res.json(); } catch (_) { data = null; }
+  } catch (_) {
+    status = 0;
+  }
+  redeemingReset = null;
+  var outcome = chatGptRedeemOutcomeText(status, data);
+  resetOutcomes[id] = { ok: outcome.ok, text: outcome.text, at: Date.now(), kind: 'chatgpt' };
   await refresh();
 }
 

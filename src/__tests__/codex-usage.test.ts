@@ -334,7 +334,7 @@ describe("fetchCodexAccountUsage — reset credits", () => {
     const result = await fetchCodexAccountUsage(credentials(), { fetchImpl: impl })
     expect(result.usage?.resetCredits?.credits).toEqual([
       { id: "RateLimitResetCredit_1", status: "available", expiresAt: Date.parse("2026-12-01T00:00:00Z"), grantedAt: Date.parse("2026-11-01T00:00:00Z"), resetType: "codex_rate_limits", title: "Reset ok" },
-      { id: null, status: "available", expiresAt: null, grantedAt: null, resetType: null, title: null },
+      { id: "has space", status: "available", expiresAt: null },
     ])
   })
 

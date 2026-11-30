@@ -1,261 +1,136 @@
 /**
- * A ChatGPT seat's banked rate-limit resets: listed on /v1/usage/quota/all in
- * the shape a Claude profile's `bankedResets` has, and redeemed through the
- * same `POST /v1/usage/quota/reset` (chatgpt-backend SPEC, "Banked resets").
+ * A ChatGPT seat's banked rate-limit resets: list them with their ids, and
+ * redeem one.
  *
- * NOTE: agent-specific. The credits come from undocumented chatgpt.com
- * endpoints: `GET /wham/rate-limit-reset-credits`, read with the seat's usage
- * (codex/usage.ts), and `POST /wham/rate-limit-reset-credits/consume`, which
- * only this module calls. A credit is finite and spending it is irreversible,
- * so nothing here redeems on its own: only an explicit request naming one.
+ * NOTE: agent-specific. Kept out of codex/, which only ever reads
+ * (codex-no-write.test.ts). These are the two undocumented endpoints the Codex
+ * apps' `/usage` screen and oc-codex-multi-auth's `codex-reset` use:
+ * `GET /wham/rate-limit-reset-credits` and
+ * `POST /wham/rate-limit-reset-credits/consume`. Both authenticate like
+ * `/wham/usage`, so they share its token checks and headers (codex/usage.ts).
  *
- * The vendor's credit ids (`RateLimitResetCredit_1` in oc-codex-multi-auth's
- * fixtures) do not fit the route's grant-id format, so each credit is listed
- * under a stable alias of its id. A redemption reads the list again and finds
- * the credit by that alias, which also proves it is still available, on this
- * seat, before anything is spent.
+ * Redeeming is irreversible and spends a finite credit, so nothing here
+ * decides to redeem; the caller names the credit. The consume carries an
+ * idempotency key derived from the credit id alone, so a retry of the same
+ * redemption - by Meridian or by oc-codex-multi-auth, which derives the same
+ * key - is recognised by the backend instead of spending a second credit.
  */
+
 import { createHash } from "node:crypto"
-import { codexRequestHeaders, fetchCodexAccountUsage } from "../codex/usage"
-import type { CodexResetCredits, CodexUsageError } from "../codex/types"
-import { QuotaResetLedger, type QuotaResetAttempt, type QuotaResetOutcome, type QuotaResetRequest, type QuotaResetResult } from "../quotaReset"
-import { FIVE_HOUR_WINDOW, SEVEN_DAY_WINDOW, profileWindowType } from "./profiles"
-import type { ChatGptCredentialSource } from "./source"
+import { availableCredits, classifyStatus, codexHeaders, getJson, RESET_CREDITS_URL, usableToken, type CodexCredentials } from "../codex/usage"
+import type { CodexRemoteError, CodexResetCredit, CodexUsageError } from "../codex/types"
 
-const CONSUME_URL = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume"
-const CONSUME_TIMEOUT_MS = 25_000
-const ERROR_BODY_MAX_CHARS = 4096
-const PROVIDER_CODE_FORMAT = /^[A-Za-z0-9_.-]{1,64}$/
-/** A credit clears the seat's 5-hour and weekly windows. */
-const CREDIT_CLEARS: readonly string[] = [FIVE_HOUR_WINDOW, SEVEN_DAY_WINDOW]
+const CONSUME_URL = `${RESET_CREDITS_URL}/consume`
+const DEFAULT_TIMEOUT_MS = 25_000
+const VENDOR_CODE = /^[A-Za-z0-9_.:-]{1,64}$/
 
-export interface ChatGptBankedResetGrant {
-  id: string
-  resetsLeft: 1
-  expiresAt: number | null
-  /** When the credit was granted: it is usable from then on. */
-  startsAt: number | null
-  paused: false
-  /** The seat-wide `applicable_available_count` > 0; null when the payload stated none. */
-  usableNow: boolean | null
-  kind: "full"
-  providerType: string | null
-  clears: string[]
-  givesBackWeekly: null
-  description: string | null
-  /** The seat's current reading of each window in `clears`, 0..100. */
-  percentUsed: Record<string, number>
-}
-
-export interface ChatGptBankedResets {
-  eligible: boolean
-  ineligibleReason: string | null
-  nextGrantId: string | null
-  grants: ChatGptBankedResetGrant[]
-  /** Credits the seat holds that cannot be listed as grants: the list was unreadable, or an entry had no id. */
-  unreadableGrants: number
-}
-
-/** The grant id a credit is listed and redeemed under. */
-export function chatGptCreditGrantId(creditId: string): string {
-  return `credit_${createHash("sha256").update(creditId).digest("hex").slice(0, 24)}`
-}
-
-/** The seat's windows a credit clears, as the seat reports them. */
-export function chatGptCreditClears(windowTypes: readonly string[]): string[] {
-  return [...new Set(windowTypes.filter(type => CREDIT_CLEARS.includes(type)))]
-}
-
-/**
- * A seat's credits in the shape of a Claude profile's `bankedResets`. Null when
- * nothing is known about them. A list that could not be read keeps the count
- * the usage payload states as unreadable grants rather than claiming none.
- *
- * `redeemable` is false where another program owns the seat's sign-in: the
- * credits are still listed, but this Meridian does not spend them.
- */
-export function chatGptBankedResets(
-  resets: CodexResetCredits | null | undefined,
-  windows: readonly { type: string; utilization: number | null }[],
-  redeemable: boolean,
-): ChatGptBankedResets | null {
-  if (!resets) return null
-  const eligibility = redeemable
-    ? { eligible: true, ineligibleReason: null }
-    : { eligible: false, ineligibleReason: "external_owner" }
-  if (resets.credits === null) {
-    const held = resets.availableCount
-    if (held === null || !Number.isSafeInteger(held) || held < 0) return null
-    return { ...eligibility, nextGrantId: null, grants: [], unreadableGrants: held }
-  }
-
-  const clears = chatGptCreditClears(windows.map(window => window.type))
-  const percentUsed: Record<string, number> = {}
-  for (const window of windows) {
-    if (clears.includes(window.type) && window.utilization !== null) percentUsed[window.type] = Math.round(window.utilization * 10_000) / 100
-  }
-  const usableNow = resets.applicableAvailableCount === null ? null : resets.applicableAvailableCount > 0
-
-  const grants: ChatGptBankedResetGrant[] = []
-  let unlisted = 0
-  for (const credit of resets.credits) {
-    if (credit.id === null) {
-      unlisted++
-      continue
-    }
-    const id = chatGptCreditGrantId(credit.id)
-    if (grants.some(grant => grant.id === id)) continue
-    grants.push({
-      id,
-      resetsLeft: 1,
-      expiresAt: credit.expiresAt,
-      startsAt: credit.grantedAt,
-      paused: false,
-      usableNow,
-      kind: "full",
-      providerType: credit.resetType,
-      clears,
-      givesBackWeekly: null,
-      description: credit.title,
-      percentUsed,
-    })
-  }
-  const stated = resets.listedCount ?? resets.credits.length
-  return {
-    ...eligibility,
-    // Credits are listed soonest expiry first, and the vendor names no next one.
-    nextGrantId: grants[0]?.id ?? null,
-    grants,
-    unreadableGrants: unlisted + Math.max(0, stated - resets.credits.length),
-  }
-}
-
-export type ChatGptResetFailureCode =
-  | "no_token" | "identity_mismatch" | "upstream_auth" | "rate_limited" | "upstream_error" | "reset_indeterminate"
-
-export type ChatGptResetResult = QuotaResetResult<ChatGptResetFailureCode>
-
-export interface ChatGptResetRedeemerDeps {
-  source: ChatGptCredentialSource
-  /**
-   * Read the seat's usage again after a consume went out, so later quota reads
-   * show the credit spent; resolves to the fresh reading's credits, or null
-   * when no fresh reading was taken.
-   */
-  reread: (seat: string) => Promise<CodexResetCredits | null>
+export interface ResetCreditOptions {
   fetchImpl?: typeof fetch
   timeoutMs?: number
+  now?: number
+}
+
+export interface ResetConsumeOptions extends ResetCreditOptions {
+  /** How many times this credit was tried before; each try after a refusal sends a key of its own. */
+  attempt?: number
+}
+
+export type ResetCreditList =
+  | { ok: true; credits: CodexResetCredit[] }
+  | { ok: false; error: CodexUsageError }
+
+/** The seat's available credits with their ids, soonest expiry first. */
+export async function listResetCredits(credentials: CodexCredentials, options: ResetCreditOptions = {}): Promise<ResetCreditList> {
+  const usable = usableToken(credentials, options.now ?? Date.now())
+  if ("error" in usable) return { ok: false, error: usable.error }
+  const result = await getJson(options.fetchImpl ?? fetch, RESET_CREDITS_URL, usable.token, credentials.accountId, options.timeoutMs)
+  if (result.error) return { ok: false, error: result.error }
+  return { ok: true, credits: availableCredits(result.body) }
 }
 
 /**
- * The redemption idempotency key chatgpt.com is sent: the same for a retry of
- * one request, so the backend can tell a repeat from a second redemption.
- * UUID-shaped, as the official clients send it.
+ * The idempotency key for redeeming `creditId`: stable across calls, because
+ * a credit is redeemed at most once, so "the same redemption" is "the same
+ * credit". The derivation is oc-codex-multi-auth's `createRedeemRequestId`
+ * byte for byte, so the two tools cannot spend one seat's credit twice
+ * between them. UUID-shaped, as the official clients send it.
  */
-function redeemRequestId(seat: string, creditId: string, requestId: string): string {
-  const bytes = createHash("sha256").update(`meridian:chatgpt-reset:${seat}:${creditId}:${requestId}`).digest().subarray(0, 16)
+export function redeemRequestId(creditId: string): string {
+  const bytes = createHash("sha256").update(`oc-codex-multi-auth:redeem-request:${creditId}`).digest().subarray(0, 16)
   bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x50
   bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80
   const hex = bytes.toString("hex")
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }
 
-function fail(status: 429 | 502 | 503, code: ChatGptResetFailureCode, message: string, dispatched = false): ChatGptResetResult {
-  return { ok: false, status, code, message, indeterminate: code === "reset_indeterminate", dispatched }
-}
+/**
+ * What a consume came to.
+ *
+ * - `redeemed`: the backend answered 2xx.
+ * - `refused`: it answered 4xx, so the credit was not spent; `code` is the
+ *   vendor's own short code when it sent one in a readable shape.
+ * - `indeterminate`: the request went out and no trustworthy answer came back
+ *   (a 5xx, a dropped connection, a body that is not JSON). The credit may or
+ *   may not be spent; never retry it automatically.
+ * - `not_sent`: the token could not be used, so nothing left the process.
+ */
+export type ResetConsumeOutcome =
+  | { kind: "redeemed"; code: string | null; windowsReset: string[]; redeemedAt: number | null }
+  | { kind: "refused"; status: number; error: CodexRemoteError | "refused"; code: string | null }
+  | { kind: "indeterminate"; status: number | null }
+  | { kind: "not_sent"; error: CodexUsageError }
 
-function answered(result: QuotaResetOutcome["result"], reason: string | null, resetsLeft: number | null, cleared: string[]): ChatGptResetResult {
-  return { ok: true, outcome: { result, reason, resetsLeft, cleared, weeklyResetsAt: null, cooldownUntil: null } }
-}
-
-function readFailure(error: CodexUsageError | null): ChatGptResetResult {
-  switch (error) {
-    case "unauthorized": return fail(502, "upstream_auth", "chatgpt.com refused the seat's access token")
-    case "rate_limited": return fail(429, "rate_limited", "chatgpt.com rate limited the request")
-    case "identity_mismatch": return fail(502, "identity_mismatch", "The seat's access token belongs to another account")
-    case "no_token":
-    case "invalid_token":
-    case "token_expired": return fail(503, "no_token", "No usable ChatGPT access token for this seat")
-    default: return fail(502, "upstream_error", "Could not read the seat's usage and reset credits")
-  }
-}
-
-function heldCount(resets: CodexResetCredits | null): number | null {
-  return resets ? resets.listedCount ?? resets.availableCount : null
-}
-
-/** The vendor's machine-readable reason for a refusal, if it gave one; its prose is never passed on. */
-async function refusalCode(response: Response): Promise<string | null> {
-  let body: unknown
+export async function consumeResetCredit(
+  credentials: CodexCredentials,
+  creditId: string,
+  options: ResetConsumeOptions = {},
+): Promise<ResetConsumeOutcome> {
+  const usable = usableToken(credentials, options.now ?? Date.now())
+  if ("error" in usable) return { kind: "not_sent", error: usable.error }
+  let response: Response
   try {
-    body = JSON.parse((await response.text()).slice(0, ERROR_BODY_MAX_CHARS))
+    response = await (options.fetchImpl ?? fetch)(CONSUME_URL, {
+      method: "POST",
+      headers: { ...codexHeaders(usable.token, credentials.accountId), "Content-Type": "application/json" },
+      body: JSON.stringify({ credit_id: creditId, redeem_request_id: redeemRequestId(options.attempt ? `${creditId}#${options.attempt}` : creditId) }),
+      // A bearer credential must never be replayed to a redirect target.
+      redirect: "error",
+      signal: AbortSignal.timeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+    })
   } catch {
-    return null
+    return { kind: "indeterminate", status: null }
   }
-  const record = (value: unknown) => typeof value === "object" && value !== null ? value as Record<string, unknown> : undefined
-  for (const candidate of [record(body)?.code, record(record(body)?.error)?.code, record(record(body)?.detail)?.code]) {
-    if (typeof candidate === "string" && PROVIDER_CODE_FORMAT.test(candidate)) return candidate
+  if (response.status >= 500) return { kind: "indeterminate", status: response.status }
+  const body = asRecord(await response.json().catch(() => null))
+  if (!response.ok) {
+    const error = classifyStatus(response.status)
+    return { kind: "refused", status: response.status, error: error === "upstream_error" ? "refused" : error, code: vendorCode(body) }
+  }
+  if (!body) return { kind: "indeterminate", status: response.status }
+  const credit = asRecord(body.credit)
+  const redeemedAt = typeof credit?.redeemed_at === "string" ? Date.parse(credit.redeemed_at) : Number.NaN
+  const windows = Array.isArray(body.windows_reset) ? body.windows_reset : typeof body.windows_reset === "string" ? [body.windows_reset] : []
+  return {
+    kind: "redeemed",
+    code: vendorCode(body),
+    windowsReset: windows.filter((w): w is string => typeof w === "string" && VENDOR_CODE.test(w)),
+    redeemedAt: Number.isFinite(redeemedAt) ? redeemedAt : null,
+  }
+}
+
+/**
+ * The vendor's short code from `code`, `error.code` or `detail.code`, only
+ * when it looks like a code: free text in an error body is attacker-
+ * influenced and is never passed on.
+ */
+function vendorCode(body: Record<string, unknown> | null): string | null {
+  const candidates = [body?.code, asRecord(body?.error)?.code, asRecord(body?.detail)?.code, body?.detail]
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && VENDOR_CODE.test(candidate)) return candidate
   }
   return null
 }
 
-export function createChatGptResetRedeemer(deps: ChatGptResetRedeemerDeps) {
-  const ledger = new QuotaResetLedger<ChatGptResetResult>()
-
-  async function redeem(input: QuotaResetRequest, seat: string): Promise<ChatGptResetResult> {
-    const credential = await deps.source.credentials(seat)
-    if (!credential.ok) return fail(503, "no_token", "No usable ChatGPT access token for this seat")
-    const { accountId, accessToken } = credential.account
-
-    const read = await fetchCodexAccountUsage(
-      { accountId, accountUserId: seat, accessToken, email: null },
-      { fetchImpl: deps.fetchImpl, timeoutMs: deps.timeoutMs },
-    )
-    if (!read.usage) return readFailure(read.error)
-    // chatgpt.com answers a mismatched account header with the token's own
-    // account (codex/usage.ts), so a credit is spent only once the read named
-    // exactly this seat.
-    if (!read.usage.identityConfirmed) return fail(502, "identity_mismatch", "chatgpt.com did not confirm the seat's identity")
-    const resets = read.usage.resetCredits
-    if (!resets || resets.credits === null) return fail(502, "upstream_error", "Could not read the seat's reset credits")
-
-    const held = heldCount(resets)
-    const creditId = resets.credits.find(credit => credit.id !== null && chatGptCreditGrantId(credit.id) === input.grantId)?.id
-    if (!creditId) return answered("unavailable", "credit_not_available", held, [])
-    if (resets.applicableAvailableCount === 0) return answered("not_limited", null, held, [])
-    const clears = chatGptCreditClears(read.usage.windows.map(window => profileWindowType(window.limitWindowSeconds)))
-
-    let response: Response
-    try {
-      response = await (deps.fetchImpl ?? fetch)(CONSUME_URL, {
-        method: "POST",
-        headers: { ...codexRequestHeaders(accessToken, accountId), "Content-Type": "application/json" },
-        body: JSON.stringify({ credit_id: creditId, redeem_request_id: redeemRequestId(seat, creditId, input.requestId) }),
-        // A bearer credential must never be replayed to a redirect target.
-        redirect: "error",
-        signal: AbortSignal.timeout(deps.timeoutMs ?? CONSUME_TIMEOUT_MS),
-      })
-    } catch {
-      await deps.reread(seat)
-      return fail(502, "reset_indeterminate", "Reset outcome is unknown; do not automatically retry", true)
-    }
-    if (response.status >= 500) {
-      await deps.reread(seat)
-      return fail(502, "reset_indeterminate", "Reset outcome is unknown; do not automatically retry", true)
-    }
-    if (response.status === 401 || response.status === 403) return fail(502, "upstream_auth", "chatgpt.com refused the seat's access token", true)
-    if (response.status === 429) return fail(429, "rate_limited", "chatgpt.com rate limited the request", true)
-    // Any other refusal spent nothing: the credit is as it was.
-    if (!response.ok) return answered("unavailable", await refusalCode(response), held, [])
-    return answered("reset", null, heldCount(await deps.reread(seat)), clears)
-  }
-
-  return {
-    /** One explicit redemption of `input.grantId` on `seat`, under the shared ledger (quotaReset.ts). */
-    redeemOnce(input: QuotaResetRequest, seat: string): Promise<QuotaResetAttempt<ChatGptResetResult>> {
-      return ledger.redeemOnce(input, () => redeem(input, seat))
-    },
-  }
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null
 }
-
-export type ChatGptResetRedeemer = ReturnType<typeof createChatGptResetRedeemer>

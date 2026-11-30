@@ -32,12 +32,11 @@ import type {
 /** Fixed by construction: an operator-supplied base URL would be a way to aim a bearer token at an arbitrary host. */
 const CHATGPT_ORIGIN = "https://chatgpt.com"
 const USAGE_URL = `${CHATGPT_ORIGIN}/backend-api/wham/usage`
-const RESET_CREDITS_URL = `${CHATGPT_ORIGIN}/backend-api/wham/rate-limit-reset-credits`
+export const RESET_CREDITS_URL = `${CHATGPT_ORIGIN}/backend-api/wham/rate-limit-reset-credits`
 const WORKSPACES_URL = `${CHATGPT_ORIGIN}/backend-api/wham/accounts/check`
 const DEFAULT_TIMEOUT_MS = 10_000
 const WORKSPACE_NAME_MAX_CHARS = 64
 const CREDIT_TITLE_MAX_CHARS = 80
-const CREDIT_ID_FORMAT = /^[\x21-\x7e]{1,256}$/
 const RESET_TYPE_FORMAT = /^[A-Za-z0-9_.:-]{1,64}$/
 
 /**
@@ -202,7 +201,7 @@ function vendorDisplayText(value: unknown, maxChars: number): string | null {
   return chars.length > maxChars ? `${chars.slice(0, maxChars - 1).join("")}\u2026` : cleaned
 }
 
-type UsableToken = { token: string; claims: CodexTokenClaims } | { error: CodexUsageError }
+export type UsableToken = { token: string; claims: CodexTokenClaims } | { error: CodexUsageError }
 
 /**
  * The access token, when it may be sent at all: present, decodable, not
@@ -210,7 +209,7 @@ type UsableToken = { token: string; claims: CodexTokenClaims } | { error: CodexU
  * credential leaves the process - if the token belongs to a different account
  * than the pool record says, no request is made.
  */
-function usableToken(credentials: CodexCredentials, now: number): UsableToken {
+export function usableToken(credentials: CodexCredentials, now: number): UsableToken {
   const token = credentials.accessToken
   if (!token) return { error: "no_token" }
   const claims = decodeCodexToken(token)
@@ -226,13 +225,8 @@ function disagrees(expected: string | null, actual: string | null): boolean {
   return expected !== null && actual !== null && expected !== actual
 }
 
-interface JsonResult {
-  body: unknown
-  error: CodexRemoteError | null
-}
-
-/** The headers every `/wham/*` request sends: the bearer token and the Codex CLI's identity. */
-export function codexRequestHeaders(token: string, accountId: string | null): Record<string, string> {
+/** What every `wham/*` request sends: the seat's bearer token and the Codex client identity. */
+export function codexHeaders(token: string, accountId: string | null): Record<string, string> {
   const headers: Record<string, string> = {
     Authorization: `Bearer ${token}`,
     Accept: "application/json",
@@ -240,13 +234,18 @@ export function codexRequestHeaders(token: string, accountId: string | null): Re
     originator: "codex_cli_rs",
     "User-Agent": codexUserAgent(),
   }
-  // Without this header the endpoint answers with an empty account_id, which
-  // would fail validation below.
+  // Without this header the usage endpoint answers with an empty account_id,
+  // which fails the identity check in fetchCodexAccountUsage.
   if (accountId) headers["ChatGPT-Account-ID"] = accountId
   return headers
 }
 
-async function getJson(
+interface JsonResult {
+  body: unknown
+  error: CodexRemoteError | null
+}
+
+export async function getJson(
   doFetch: typeof fetch,
   url: string,
   token: string,
@@ -257,7 +256,7 @@ async function getJson(
   try {
     response = await doFetch(url, {
       method: "GET",
-      headers: codexRequestHeaders(token, accountId),
+      headers: codexHeaders(token, accountId),
       // A bearer credential must never be replayed to a redirect target.
       redirect: "error",
       signal: AbortSignal.timeout(timeoutMs ?? DEFAULT_TIMEOUT_MS),
@@ -277,7 +276,7 @@ async function getJson(
   }
 }
 
-function classifyStatus(status: number): CodexRemoteError {
+export function classifyStatus(status: number): CodexRemoteError {
   if (status === 401 || status === 403) return "unauthorized"
   if (status === 429) return "rate_limited"
   return "upstream_error"
@@ -347,10 +346,11 @@ async function collectResetCredits(
 
 /**
  * The credits still available to redeem, soonest expiry first. One whose
- * expiry or id cannot be read is kept, with a null in its place: it is still
- * a banked reset, and dropping it would understate what the seat holds.
+ * expiry cannot be read is kept, last, with a null expiry, and one without an
+ * id is kept without it: it is still a banked reset, and dropping it would
+ * understate what the seat holds. Display details are kept only when readable.
  */
-function availableCredits(value: unknown): CodexResetCredit[] {
+export function availableCredits(value: unknown): CodexResetCredit[] {
   const raw = asRecord(value)
   if (!Array.isArray(raw?.credits)) return []
 
@@ -359,17 +359,21 @@ function availableCredits(value: unknown): CodexResetCredit[] {
     const credit = asRecord(entry)
     if (credit?.status !== "available") continue
     const id = typeof credit.id === "string" ? credit.id.trim() : ""
+    const grantedAt = timestampOrNull(credit.granted_at)
     const resetType = typeof credit.reset_type === "string" ? credit.reset_type.trim() : ""
+    const title = vendorDisplayText(credit.title, CREDIT_TITLE_MAX_CHARS)
     credits.push({
-      id: CREDIT_ID_FORMAT.test(id) ? id : null,
+      ...(id ? { id } : {}),
       status: "available",
       expiresAt: timestampOrNull(credit.expires_at),
-      grantedAt: timestampOrNull(credit.granted_at),
-      resetType: RESET_TYPE_FORMAT.test(resetType) ? resetType : null,
-      title: vendorDisplayText(credit.title, CREDIT_TITLE_MAX_CHARS),
+      ...(grantedAt !== null ? { grantedAt } : {}),
+      ...(RESET_TYPE_FORMAT.test(resetType) ? { resetType } : {}),
+      ...(title !== null ? { title } : {}),
     })
   }
-  return credits.sort((a, b) => (a.expiresAt ?? Number.POSITIVE_INFINITY) - (b.expiresAt ?? Number.POSITIVE_INFINITY))
+  // Ties broken by id, so two instances reading one seat pick the same credit.
+  return credits.sort((a, b) => (a.expiresAt ?? Number.POSITIVE_INFINITY) - (b.expiresAt ?? Number.POSITIVE_INFINITY)
+    || (a.id ?? "").localeCompare(b.id ?? ""))
 }
 
 function timestampOrNull(value: unknown): number | null {

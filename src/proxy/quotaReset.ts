@@ -31,7 +31,7 @@ export interface QuotaResetOutcome {
 
 export interface QuotaResetFailure<Code extends string = string> {
   ok: false
-  status: 429 | 502 | 503
+  status: 409 | 429 | 502 | 503
   code: Code
   message: string
   indeterminate: boolean

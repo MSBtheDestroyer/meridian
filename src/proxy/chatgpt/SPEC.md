@@ -59,10 +59,10 @@ Code: `src/proxy/chatgpt/` (incl. `migrate/`), `src/proxy/codex/`,
     failure leaves; an attempt that never reached the provider records
     nothing. The history is never a credential, so a malformed entry is
     dropped on read rather than failing the store. Owner approval pending.
-- **Banked resets are listed for every seat and spent only on an owned one**
-  (owner-requested 2026-11-26, Portal AI_TODO #762). Each seat's
+- **Banked resets are listed for every seat and spent through the owner's
+  redeemer** (owner-requested 2026-11-26, Portal AI_TODO #762). Each seat's
   `/v1/usage/quota/all` entry carries `bankedResets` in the Claude shape
-  (`chatgpt/resetCredits.ts`), built from the credit list the usage read
+  (`chatgpt/bankedResets.ts`), built from the credit list the usage read
   already fetches: one grant per available credit, `resetsLeft: 1`,
   `kind: "full"`, `clears` the seat's reported `five_hour`/`seven_day`
   windows, `percentUsed` their current reading, `startsAt` the grant time,
@@ -71,25 +71,41 @@ Code: `src/proxy/chatgpt/` (incl. `migrate/`), `src/proxy/codex/`,
   the soonest-expiring credit, and `unreadableGrants` for credits it holds but
   cannot list (no id, or the list unreadable while the usage payload states a
   count). Credit ids do not fit the route's grant-id format, so each is listed
-  as `credit_` plus 24 hex of its SHA-256, which Meridian resolves by reading
-  the list again. A followed seat (`follow-external`) lists them with
+  as `credit_` plus its `creditKey` (`resetRedeem.ts`). A followed seat
+  (`follow-external`) lists them with
   `eligible: false, ineligibleReason: "external_owner"`, and the reset route
   answers it 400 `not_owned`: its sign-in belongs to oc-codex-multi-auth,
   whose own `codex-reset` spends them.
-  Redemption is the Claude route's contract (explicit only, one per profile in
-  flight, dispatched outcomes replayed per request ID; `quotaReset.ts`). Before
-  the consume POST, Meridian reads usage and the credit list with the seat's
-  token and requires the read to confirm the seat's account and user, the
-  named credit to still be listed available, and the seat to state a credit
-  applies now (else `not_limited`, nothing sent). The vendor's
-  `redeem_request_id` is a UUID derived from the seat, credit and request ID,
-  so a retried request is one redemption upstream too. A 4xx refusal spent
-  nothing and answers `unavailable` with only the vendor's code; 5xx, timeout
-  or transport loss after dispatch is `indeterminate`. A dispatched outcome
-  drops the seat's cached usage and reads it again; a confirmed reset also
-  drops its last response's windows and a quota bench, never a token or
-  provider-fault bench. `codex/` stays read-only: the consume POST lives in
-  `chatgpt/resetCredits.ts`.
+  `POST /v1/usage/quota/reset` keeps the Claude route's contract (explicit
+  only, one per profile in flight, dispatched outcomes replayed per request
+  ID; `quotaReset.ts`) and spends the named credit through the same redeemer
+  as the seat's card, as a person's redemption. It sends nothing unless the
+  seat's latest usage reading confirmed its account and user and states a
+  credit applies now (else `not_limited`).
+- **Banked resets are spent only by the owner, once each.** Only `owned` mode
+  holding the writer lease redeems (`resetRedeem.ts`); the consume lives in
+  `chatgpt/resetCredits.ts` because `codex/` only ever reads. A credit is
+  written to `chatgpt-reset-ledger.json` before its consume is sent, so a
+  crash leaves it marked as tried, never free to try again; one whose outcome
+  is unknown is never retried, and the idempotency key is oc-codex-multi-auth's
+  derivation from the credit id, so the two tools cannot spend one credit
+  twice. After a confirmed redemption, by any route, the seat's cached usage is
+  dropped, its quota bench and its last response's windows are lifted, and its
+  usage is read again once any read already running has finished.
+- **Auto-redeem spends a reset as late as it can** (`resetPolicy.ts`, pure;
+  `resetScheduler.ts`, a one-minute tick started by `startProxyServer` on an
+  owned instance). Only the binding window triggers, a seat that renews before
+  a reset's deadline waits for the deadline, a prevented reset is skipped, and
+  a refused one is retried every 30 minutes with a fresh idempotency key.
+  It is off by default (`resetAutoRedeem`), so of several instances owning
+  the same accounts only the one a supervisor turns on redeems. Before the
+  consume a scheduled redemption reads the seat afresh and stops, as
+  `superseded`, when another instance already reset it; credits are picked
+  soonest expiry first, ties by id, so a race spends one credit under one
+  idempotency key. A "don't redeem" decision holds its seat until the binding
+  window renews. The
+  plan is computed while auto-redeem is off, so a supervisor can ask ahead of
+  it; Meridian never asks anyone itself.
 - Seats are profiles with `type: "chatgpt"` and their own active pointer; they
   never live in Claude's profile config. All additions are absent unless
   ChatGPT is enabled, and existing fields keep their meaning

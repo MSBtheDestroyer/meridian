@@ -66,8 +66,9 @@ does not redeem them.
 ChatGPT seats list their banked rate-limit reset credits in the same shape.
 Each credit is one grant: `resetsLeft: 1`, `kind: "full"`, `clears` the
 seat's `five_hour` and `seven_day` windows as the seat reports them, and
-`percentUsed` their current reading. `id` is `credit_` plus 24 hex characters,
-a stable alias of the vendor's credit id. ChatGPT states how many credits
+`percentUsed` their current reading. `id` is `credit_` plus the credit's
+`creditKey`, the short hash the reset plan and decisions name it by, never the
+vendor's credit id. ChatGPT states how many credits
 apply right now, not which, so `usableNow` is the same for all of a seat's
 credits: `true` while any applies (normally only while the seat is limited),
 `null` when the vendor did not say. `nextGrantId` is the credit expiring
@@ -150,21 +151,120 @@ Every Claude OAuth usage, identity and reset request identifies itself as the
 Claude Code version installed with Meridian.
 
 A ChatGPT seat's credit is redeemed with the same request, naming the seat's
-profile ID and one of its grant IDs. Only a seat whose sign-in Meridian owns
-can redeem; a followed seat answers HTTP 400 `not_owned`. Before spending
-anything, Meridian reads the seat's usage and credit list with the seat's own
-token. It sends nothing when the read does not confirm the seat's account
-(HTTP 502 `identity_mismatch`), when the credit is no longer available
-(`result: "unavailable"`, `reason: "credit_not_available"`), or when ChatGPT
-says no credit applies right now (`result: "not_limited"`). A refusal from
-ChatGPT spends nothing and answers `result: "unavailable"` with ChatGPT's code
-as `reason` when it gave one. A confirmed reset answers `result: "reset"`,
-`cleared` the windows the credit clears, and `resetsLeft` from a fresh read of
-the seat (`null` if that read did not land). `weeklyResetsAt` and
-`cooldownUntil` are always `null` for a seat. Single-flight, replay,
-`request_id_conflict` and `indeterminate` behave exactly as for Claude; the
-request sent to ChatGPT carries an idempotency key derived from the seat,
-credit and `requestId`.
+profile ID and one of its grant IDs. Only an `owned` instance redeems: one
+that does not own the seat's sign-in answers HTTP 400 `not_owned`, one that
+lost the writer lease since HTTP 409 `not_owned`. Meridian sends nothing when
+the seat's latest usage reading did not confirm its account (HTTP 502
+`identity_mismatch`), when there is no such reading (HTTP 503 `unavailable`),
+or when that reading says no credit applies right now
+(`result: "not_limited"`). The redemption is the one the seat's card runs
+([below](#redeeming-a-chatgpt-seats-banked-reset)), for the named credit: the
+same ledger, the same idempotency key per credit, and one redemption per seat,
+so while the card or auto-redeem is redeeming the seat the route answers HTTP
+409 `reset_in_progress`. A credit no longer listed, or one an earlier attempt
+may have spent, answers `result: "unavailable"`,
+`reason: "credit_not_available"`. A refusal from ChatGPT spends nothing and
+answers `result: "not_limited"` when ChatGPT counted no credit applicable, else
+`result: "unavailable"`. A confirmed reset answers `result: "reset"`, `cleared`
+the windows the credit clears, and `resetsLeft` from the credit list read after
+it (`null` if that read failed). An outcome Meridian cannot vouch for (no
+answer, a 5xx, a success while ChatGPT still lists the credit) is HTTP 502
+`reset_indeterminate`, and a reset that spent the credit but cleared nothing is
+HTTP 502 `reset_spent_without_reset`, both `indeterminate: true`.
+`weeklyResetsAt` and `cooldownUntil` are always `null` for a seat.
+Single-flight, replay and `request_id_conflict` behave exactly as for Claude.
+
+### Redeeming a ChatGPT seat's banked reset
+
+`POST /profiles/:id/chatgpt-resets/redeem` spends one of a ChatGPT seat's
+banked rate-limit resets: the one that expires soonest. `:id` is the seat's
+profile id, seat id or an alias. There is no body. ChatGPT clears the seat's
+usage windows and keeps its renewal date.
+
+Only an instance in `owned` mode that holds the writer lease (and is not
+`MERIDIAN_CREDENTIALS_READONLY`) redeems; any other answers HTTP 409
+`not_owned`. The route inherits API-key authentication, rejects cross-origin
+browser requests (403 `forbidden_origin`), and answers 404 `profile_not_found`
+for an id that names no seat.
+
+Meridian lists the seat's credits again, writes the chosen credit to
+`chatgpt-reset-ledger.json` beside the seat store before the consume is sent,
+and records how it ended. The consume carries an idempotency key derived from
+the credit id alone, the same key oc-codex-multi-auth's `codex-reset` sends.
+A credit whose consume may have gone through (no answer, a 5xx, an unreadable
+answer, or a success while ChatGPT still lists the credit) is never tried
+again; one ChatGPT refused may be redeemed again by hand. One redemption runs
+per seat at a time (409 `redeem_in_progress`).
+
+HTTP 200 returns `{profile, result: "redeemed", creditKey, expiresAt,
+windowsReset, redeemedAt, remaining, usage}`: `creditKey` is a short hash
+naming the credit, never its id; `usage` is the seat's reading taken after the
+reset, and the seat's quota bench is lifted. Failures return `{profile, code,
+error}`: 502 `redeem_failed` (with `creditKey`, `expiresAt` and
+`indeterminate`; `indeterminate: true` means the reset may have been spent, so
+re-read the seat before trying again), 404 `no_reset` (none banked, or every
+banked one already tried), 503 `unavailable` (the seat's token cannot be used
+or the credit list could not be read; nothing was sent).
+
+### Auto-redeeming ChatGPT banked resets
+
+On an `owned` instance Meridian plans every seat's banked resets once a
+minute and, with the `resetAutoRedeem` ChatGPT setting on, redeems the due
+one by itself. It is off by default: two instances owning the same ChatGPT
+accounts must never both redeem them, so a supervisor (Vibeterm) turns it on
+for exactly one. A redeemed reset keeps the seat's renewal date,
+so it is spent as late as possible. For the seat's soonest-expiring reset that
+may still be tried (expiry E, the binding window's renewal R, margin
+`resetSafetyMarginHours`, 2 by default):
+
+- **usage**: once the binding window (the widest one at least a week wide;
+  5-hour windows never count) has at most `resetNearEmptyPoints` (0.5)
+  percentage points left, and only when R is at or after E - margin;
+- **deadline**: at E - margin, whatever the usage.
+
+ChatGPT counts a reset as applicable only once a seat is limited, so a due
+reset is tried even when it is not: a refusal leaves it banked and it is tried
+again every 30 minutes, each time with an idempotency key of its own. A reset
+that went through but left the binding window as used as before is
+`spent_without_reset` and is reported as a failure.
+
+Right before the irreversible consume, a scheduled redemption lists the
+seat's credits and reads its usage again, with no cache, and stops, recorded
+`superseded` (the credit stays banked), when the credit is gone, the binding
+window started within the last 15 minutes and is not near empty (another
+instance, or a renewal, just reset it), or a usage-triggered redemption finds
+the window no longer near empty. Credits are taken soonest expiry first, ties
+by credit id, so two instances redeeming one seat at once name the same credit
+and send the same idempotency key, and ChatGPT spends it once. A person's
+redeem from the card skips this gate: ChatGPT decides.
+
+`GET /profiles/chatgpt-resets/plan` answers `{settings, seats, asOf}`.
+`settings` holds `enabled`, `nearEmptyPoints`, `safetyMarginHours` and
+`askAheadHours` (how far ahead a supervisor such as Vibeterm asks; Meridian
+only reports it). Each seat is `{profile, seat, available, next: {creditKey,
+expiresAt} | null, binding: {type, utilization, resetsAt} | null, applicable,
+trigger: "usage" | "deadline" | "none", due, earliestRedeemAt, deadlineAt,
+decision: "pending" | "approved" | "prevented", heldUntil, reason,
+lastAttempt}`.
+`earliestRedeemAt` is exact for the deadline and projected from the window's
+pace so far for usage; `reason` is a sentence for a person. The plan is
+computed while auto-redeem is off too.
+
+`PUT /profiles/chatgpt-resets/decisions` with `{creditKey, decision:
+"approve" | "prevent"}` records the operator's say on one reset (same-origin
+only; 400 `invalid_request`, 404 `reset_not_found`). A prevented reset is never
+auto-redeemed, and its seat is held: none of its resets is redeemed by itself
+until the seat's binding window renews (`heldUntil` on the plan and in the
+answer), so "don't" never turns into "spend the next one". Approving that
+reset lifts the hold. An approval is otherwise recorded and shown only, since
+an unanswered plan proceeds as well.
+
+`GET /profiles/events` carries `reset_planned` (a seat's next redemption
+changed: another reset, trigger, or a time that moved an hour or more),
+`reset_redeemed` and `reset_redeem_failed`, each with `provider: "chatgpt"`
+and `reset: {creditKey, expiresAt, trigger, earliestRedeemAt, outcome,
+error}`. A refusal ChatGPT counted no reset applicable for is reported only
+when no later try fits before the reset expires.
 
 
 ## Reading Token and Cache Metrics

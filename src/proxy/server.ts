@@ -10,9 +10,10 @@ import { internalClientAttributionHeaders, meridianWarmAttribution, readClientAt
 import { sanitizeClaudeEgressEnv } from "./claudeEgress"
 import { resolveChatGptSource } from './chatgpt/config'
 import { startRenewalSchedule } from './chatgpt/owned'
+import { startResetSchedule } from './chatgpt/resetScheduler'
 import { ChatGptTurnLedger, chatGptTokenFields, createChatGptAdmission, createChatGptParityBackend, createUnpricedModelWarning, decorateChatGptTurn, type ChatGptTurnNotes } from './chatgpt/parity'
 import { BURN_SPARSE_WINDOW_MS, creditBurn } from './chatgpt/creditRates'
-import { chatGptFeatureCapabilities, effectiveCreditsPolicy, forcedReasoningSummary, getChatGptFeatures, resetChatGptFeatures, updateChatGptFeatures, validateChatGptFeatureUpdate } from './chatgpt/features'
+import { chatGptFeatureCapabilities, effectiveCreditsPolicy, forcedReasoningSummary, getChatGptFeatures, resetAutoRedeemSettings, resetChatGptFeatures, updateChatGptFeatures, validateChatGptFeatureUpdate } from './chatgpt/features'
 import { resolveModelPricing } from '../telemetry/pricing'
 import { getPricingOverrides } from '../telemetry/pricingStore'
 import { computeSummary } from '../telemetry/percentiles'
@@ -20,15 +21,19 @@ import { CATALOG_CLIENT_VERSION, chatGptModelList, createChatGptModelCatalog, ty
 import { createHash } from 'node:crypto'
 import { claudeReturnUsage, isExactClaudeWireModel, routeAvailability } from './routeAvailability'
 import { freshPlanExhaustion } from './freshPlanExhaustion'
-import { capacityObservationIsFresh, parseManagedExclusionEvidence, type ManagedExclusionEvidence } from './managedExclusionEvidence'
+import { capacityObservationIsFresh, CYBERSEC_PRESERVATION_HEADER, parseManagedExclusionEvidence, POLICY_PRESERVED_REASON, resolveCybersecPreservation, type ManagedExclusionEvidence } from './managedExclusionEvidence'
 import { CHATGPT_MANAGED_PROTECTION_REASONS, chatGptRefusalPoolKey, proveChatGptRouteRefusal } from './chatgpt/routeRefusal'
 import { createCodexClientVersion } from './chatgpt/clientVersion'
 import { CHATGPT_WARM_MODELS, chatGptRefusalDiagnosis, chatGptWarmBody, createChatGptProfileSurface } from './chatgpt/profileSurface'
 import { chatGptNameProblem, seatWindows, type ChatGptProfile } from './chatgpt/profiles'
 import { applyChatGptRemoval, applyChatGptRename } from './chatgpt/seatOps'
-import { createChatGptResetRedeemer } from './chatgpt/resetCredits'
+import { chatGptResetLedgerPath, chatGptStorePath } from './chatgpt/paths'
+import { createResetRedeemer, resetCreditKey, type ResetRedeemResult } from './chatgpt/resetRedeem'
+import { createResetScheduler, type ResetEvent } from './chatgpt/resetScheduler'
+import { planSeatReset, seatResetResult, seatResetThrew, type ChatGptResetResult } from './chatgpt/bankedResets'
+import { codexBindingWindow } from './codex/windows'
 import { currentCodexUsageEvidence, forgetCodexUsage, getCodexUsage } from './codex/service'
-import type { CodexResetCredits, CodexUsageResponse } from './codex/types'
+import type { CodexUsageResponse } from './codex/types'
 import { createUpstreamRegistry, isImageEndpoint, UnknownProviderError, type UpstreamEndpoint } from './upstream/backend'
 import { createClaudeBackend } from './upstream/claude'
 import { providerForModel } from './upstream/provider'
@@ -75,7 +80,7 @@ import { DrainBodyError, readDrainBody } from "./drainBody"
 import { isGenerationSubmission, onGenerationResponseSettled } from "./generationAdmission"
 import { closeServerWithGracePeriod, joinShutdownCleanup, ShutdownProgress, trackServerConnections, waitForShutdownIdle, withShutdownDeadline } from "./shutdown"
 import { fetchOAuthUsage, fetchOAuthUsageResult, toUsageEntry, peekOAuthUsage, peekSuccessfulOAuthUsage, clearOAuthUsageForProfile, redeemOAuthQuotaResetOnce } from "./oauthUsage"
-import { quotaResetBody, type QuotaResetAttempt, type QuotaResetRequest, type QuotaResetResult } from "./quotaReset"
+import { QuotaResetLedger, quotaResetBody, type QuotaResetAttempt, type QuotaResetRequest, type QuotaResetResult } from "./quotaReset"
 import { isSameOriginRequest } from "../sameOrigin"
 import { resolveSdkWorkingDirectory } from "./cwd"
 import type { Context } from "hono"
@@ -132,9 +137,9 @@ import { detectSupervision } from "./supervision"
 import type { RequestMetric } from "../telemetry"
 import { assistantRefusalOf, type AssistantRefusal, canRecoverCapturedToolUses, uncapturedRecoveryVeto, streamedToolBlockVeto, cliRejectedToolResults, type StreamedToolBlockRecord, type UncapturedDeliveryVeto, classifyError, extractSdkTermination, formatSdkTermination, classifyResumeRefusal, isRateLimitError, isExtraUsageRequiredError, isExpiredTokenError, isAccountFailoverError, isQuotaRefusal, isOutputTokenCapExceeded } from "./errors"
 import { createSseRelayStream, relayStreamAttempt } from "./sseFailureSniff"
-import { refreshOAuthToken, ensureFreshToken, startBackgroundRefresh, stopBackgroundRefresh, createPlatformCredentialStore, readStoredCredentialSnapshot, getAuthRenewalStatus, getStoredPlanFields, renewalStatusFor, resolveRenewalWarnDays, type CredentialStore, type StoredPlanFields, type AuthRenewalStatus } from "./tokenRefresh"
+import { refreshOAuthToken, ensureFreshToken, startBackgroundRefresh, stopBackgroundRefresh, createPlatformCredentialStore, usesMacosCredentialStore, onMacosCredentialAccessFailure, readStoredCredentialSnapshot, getAuthRenewalStatus, getStoredPlanFields, renewalStatusFor, resolveRenewalWarnDays, type CredentialStore, type StoredPlanFields, type AuthRenewalStatus } from "./tokenRefresh"
 import { authLifecycleFor, authLifecycleLoggedOut, describeAuthLifecycleEvent, observeCredentialInBackground, onAuthLifecycleTransition, type AuthLifecycleTransition } from "./authLifecycle"
-import { profileLoginState, reconcileClaudeProfileAuth } from "./profileLoginState"
+import { authCheckUncertain, ClaudeProfileDisplayAuth, legacyLoggedIn, profileLoginState, reconcileClaudeProfileAuth, storedLoginLoggedOut, type ProfileLoginState } from "./profileLoginState"
 import { planAllowance } from "./planAllowance"
 import { isCredentialsReadOnly, logCredentialsModeBanner } from "./credentialsMode"
 import { runtimeCancelWarning } from "./runtimeCancelWarning"
@@ -162,7 +167,7 @@ import { resolveReachabilityThresholds } from "./upstreamReachabilityConfig"
 import type { AnthropicSseEvent } from "./openai"
 import { translateOpenAiToAnthropic, translateAnthropicToOpenAi, buildModelList, createSseTranslator, translateAnthropicSseError } from "./openai"
 import { accountModelReadDue, accountModelsState, accountOffersModelEffort, clearAccountModels, fetchAccountModels, toAccountModelList, type AccountModel } from "./accountModels"
-import { cvpAccessFor, cvpReadingBody, cvpAccessOn, lastClaudeAiReadingAt, cvpActive, cyberVerificationField, cyberVerificationOf, forgetCvpAccess, isCvpModelId, normalizeCvpModel, parseRoutingRequirements, recordCvpReading, routingRequireOf, recordCvpRefusal, ROUTING_REQUIRE_HEADER, setCvpOrganizationLookup, type CyberVerificationField } from "./cvpAccess"
+import { cvpAccessFor, cvpReadingBody, cvpAccessOn, lastClaudeAiReadingAt, cvpActive, cyberVerificationField, cyberVerificationOf, forgetCvpAccess, holdsCvpAccess, isCvpModelId, normalizeCvpModel, parseRoutingRequirements, recordCvpReading, routingRequireOf, recordCvpRefusal, ROUTING_REQUIRE_HEADER, setCvpOrganizationLookup, type CyberVerificationField } from "./cvpAccess"
 import { normalizeJcodeSessionId } from "./adapters/jcode"
 import { extractLettaConversationId, LETTA_CONVERSATION_HEADER } from "./adapters/letta"
 import { isClaudeCodeClient } from "./adapters/claudecode"
@@ -198,7 +203,8 @@ import { inspectExecutionHistory } from "./executionHistory"
 import { getAdapterTransforms } from "./transforms/registry"
 import { loadPlugins, getActiveTransforms } from "./plugins/loader"
 import type { LoadedPlugin } from "./plugins/types"
-import { authKeepaliveTargets, resolveProfile, unknownPinnedProfile, unknownProfileResponse, listProfiles, setActiveProfile, getActiveProfileId, resolveActiveProfileId, getEffectiveProfiles, hasProfiles, restoreActiveProfile, invalidateDiskProfileCache, shareableCredentialDir, resetActiveProfile, type ProfileConfig, type ResolvedProfile } from "./profiles"
+import { authKeepaliveTargets, findProfileByIdOrAlias, resolveProfile, unknownPinnedProfile, unknownProfileResponse, listProfiles, setActiveProfile, getActiveProfileId, resolveActiveProfileId, getEffectiveProfiles, hasProfiles, restoreActiveProfile, invalidateDiskProfileCache, shareableCredentialDir, resetActiveProfile, type ProfileConfig, type ResolvedProfile } from "./profiles"
+import { CACHE_TTL_HEADER, cacheTtlFromHeader, invalidCacheTtlResponse } from "./cacheTtl"
 import { applyProfileRemove } from "./profileRemove"
 import { adoptedProfiles, followStatus, isFollowEnabled, startFollowPolling, stopFollowPolling, logFollowBanner, FOLLOW_POLL_INTERVAL_MS } from "./followActive"
 import { startFollowUsagePolling, stopFollowUsagePolling } from "./followUsage"
@@ -207,7 +213,7 @@ import { createHookDispatcher, HOOK_EVENTS, HOOK_LIMITS, hookTargetLabel, parseH
 import { createOAuthCallbackRegistry, normalizePublicUrl, requestPublicOrigin } from "./oauthCallbacks"
 import { renderLoginCallbackPage } from "../telemetry/loginCallbackPage"
 import { filterEligibleProfileIds, mergeRoutingExcludedProfiles, parseRoutingExcludedProfiles } from "./routingExclusions"
-import { canonicalRoutingExcludedProfileIds, evaluateRoutingProfileAccess, noEligibleProfilesResponse, profileExcludedResponse, profileHeldResponse, profileNoCvpResponse, replacementForExcludedActive } from "./routingExclusionRuntime"
+import { canonicalRoutingExcludedProfileIds, evaluateRoutingProfileAccess, noEligibleProfilesResponse, profileExcludedResponse, profileHasCvpResponse, profileHeldResponse, profileNoCvpResponse, replacementForExcludedActive } from "./routingExclusionRuntime"
 import {
   describeUsageReserveHold,
   newestClaudeWindows,
@@ -591,12 +597,20 @@ function credentialStoreForProfile(profile: ResolvedProfile): CredentialStore | 
   )
 }
 
-function profileIdsForCredentialKey(config: ProxyConfig, key: string): string[] {
+function usesDefaultCredentialFallback(profile: ResolvedProfile): boolean {
+  return Object.keys(profile.env).length === 0
+}
+
+function profileIdsForCredentialKey(config: ProxyConfig, key: string, purpose: "lifecycle" | "macos-access" = "lifecycle"): string[] {
   const profiles = getEffectiveProfiles(config.profiles)
   if (profiles.length === 0) return createPlatformCredentialStore().refreshKey === key ? ["default"] : []
+  const matchesMacosFallback = purpose === "macos-access" && createPlatformCredentialStore().refreshKey === key
   return profiles
     .map(profile => resolveProfile(config.profiles, config.defaultProfile, profile.id))
-    .filter(resolved => credentialStoreForProfile(resolved)?.refreshKey === key)
+    .filter(resolved => {
+      const store = credentialStoreForProfile(resolved)
+      return store ? store.refreshKey === key : matchesMacosFallback && usesDefaultCredentialFallback(resolved)
+    })
     .map(resolved => resolved.id)
 }
 
@@ -610,10 +624,23 @@ async function ensureFreshTokenForProfiles(config: ProxyConfig): Promise<void> {
   // A profile adopted from a followed instance is that instance's to maintain;
   // its plan is re-read there.
   const adopted = new Set(adoptedProfiles().map(p => p.id))
+  const macosMaintainedKeys = usesMacosCredentialStore() ? new Set<string>() : undefined
+  let needsDefaultFallback = false
   for (const profile of profiles) {
     const resolved = resolveProfile(config.profiles, config.defaultProfile, profile.id)
     const store = credentialStoreForProfile(resolved)
-    if (store) await ensureFreshToken(store, undefined, !adopted.has(profile.id)).catch(() => {})
+    if (store) {
+      if (store.refreshKey !== undefined) macosMaintainedKeys?.add(store.refreshKey)
+      await ensureFreshToken(store, undefined, !adopted.has(profile.id)).catch(() => false)
+    } else if (macosMaintainedKeys && usesDefaultCredentialFallback(resolved)) {
+      needsDefaultFallback = true
+    }
+  }
+  if (macosMaintainedKeys && needsDefaultFallback) {
+    const store = createPlatformCredentialStore()
+    if (store.refreshKey === undefined || !macosMaintainedKeys.has(store.refreshKey)) {
+      await ensureFreshToken(store, undefined, true).catch(() => false)
+    }
   }
 }
 
@@ -1000,8 +1027,12 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // Meridian deployments run one proxy per terminal, so the same OpenCode
   // session must also be serialized through the shared session directory.
   const crossProcessTurnStaleMs = Math.max(1_000, envInt("SESSION_TURN_STALE_MS", 30_000))
+  // Turn locks and transcript bookkeeping stay in the store this instance was
+  // created for. Work a response leaves running (fork abandonment, the sweep
+  // after it) must not follow a later setSessionStoreDir into another store.
+  const sessionStoreDir = getSessionStoreDir()
   const crossProcessSessionTurns = new CrossProcessTurnCoordinator(
-    join(getSessionStoreDir(), "turn-locks"),
+    join(sessionStoreDir, "turn-locks"),
     {
       acquireTimeoutMs: Math.max(
         1_000,
@@ -1018,6 +1049,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // retirement below the deletion rate (sessionGcLimits.ts).
   const sessionGcLimits = resolveSessionGcLimits(envInt, SESSION_TURN_MAX_HOLD_MS)
   const sessionGcOptions: SessionLifecycleOptions = {
+    storeDir: sessionStoreDir,
     maxPending: sessionGcLimits.maxPending,
     maxDeletesPerRun: sessionGcLimits.maxDeletesPerRun,
     // Also reaches a sweep already running when beginDrain flips the state.
@@ -1079,7 +1111,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
   const collectSessionGcPins = (): TranscriptLocator[] => {
     const pins: TranscriptLocator[] = [...activeSessionGcPins.values()].map((entry) => entry.locator)
-    for (const session of Object.values(readSessionStoreSnapshot())) {
+    // The mappings of the store this instance was created for: a sweep that
+    // outlives a setSessionStoreDir keeps judging pins in its own store.
+    for (const session of Object.values(readSessionStoreSnapshot(sessionStoreDir))) {
       if (session.currentTranscript?.sessionId === session.claudeSessionId) {
         pins.push(session.currentTranscript)
       }
@@ -1332,15 +1366,55 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   const routingUnavailableProfileIdsFor = (profiles: readonly ProfileConfig[]) => [
     ...new Set([...routingExcludedProfileIdsFor(profiles), ...routingHeldProfileIdsFor(profiles)]),
   ]
-  const routingUnavailableProfileIds = () => routingUnavailableProfileIdsFor(getEffectiveProfiles(finalConfig.profiles))
   /**
    * Whether some profile is out of work routing only because the supervisor's
    * managed list names it. Such a pool has no account the supervisor will let
    * it use, which is a capacity wait; a pool the user's own list empties is a
    * configuration error.
    */
-  const someOutOnlyByManagedExclusion = (managed: readonly string[] = managedRoutingExcludedProfileIds()): boolean => {
-    const profiles = getEffectiveProfiles(finalConfig.profiles)
+  /**
+   * Profiles the supervisor's last evidence keeps out of general work by
+   * policy (`cybersec-preserved`) rather than capacity, whatever the
+   * evidence's age: a policy describes the list as written, and the evidence
+   * goes with any write of the lists that does not replace it. Their own
+   * resets never name a pool's wait, since none of them reopens it.
+   */
+  const cybersecPreservedProfileIds = (): ReadonlySet<string> => {
+    const evidence = managedExclusionEvidence
+    if (!evidence) return new Set()
+    return new Set([...evidence.reasons].flatMap(([id, reason]) => reason === POLICY_PRESERVED_REASON ? [id] : []))
+  }
+  /** `cybersecPreservationDefault`; unset is on, as before the setting existed. */
+  const cybersecPreservationDefault = (): boolean => getSetting("cybersecPreservationDefault") !== false
+  /** The supervisor's managed list as plain work meets it: without the preserved profiles when preservation is off. */
+  const managedRoutingExcludedProfileIdsFor = (preserve: boolean): string[] => {
+    const managed = managedRoutingExcludedProfileIds()
+    if (preserve) return managed
+    const preserved = cybersecPreservedProfileIds()
+    return canonicalRoutingExcludedProfileIds(getEffectiveProfiles(finalConfig.profiles), managed).filter(id => !preserved.has(id))
+  }
+  /** What the active pointer must not rest on: preserved profiles only while the machine default keeps work off them. */
+  const pointerUnavailableProfileIdsFor = (profiles: readonly ProfileConfig[]): string[] => {
+    return [...new Set([
+      ...canonicalRoutingExcludedProfileIds(profiles, mergeRoutingExcludedProfiles(
+        userRoutingExcludedProfileIds(), managedRoutingExcludedProfileIdsFor(cybersecPreservationDefault()))),
+      ...routingHeldProfileIdsFor(profiles),
+    ])]
+  }
+  /**
+   * What a Claude row records of the request's preservation: present only on
+   * the work the header applies to, unpinned and without `x-meridian-require`.
+   */
+  const cybersecPreservationTelemetry = (headers: Headers): Pick<RequestMetric, "cybersecPreservation" | "cybersecPreservationSource"> => {
+    if (headers.get("x-meridian-profile") || isMeridianWarm(headers) ||
+      parseRoutingRequirements(headers.get(ROUTING_REQUIRE_HEADER) ?? undefined).known.length > 0) return {}
+    const resolved = resolveCybersecPreservation(headers.get(CYBERSEC_PRESERVATION_HEADER) ?? undefined, cybersecPreservationDefault())
+    return resolved.error === null ? { cybersecPreservation: resolved.value, cybersecPreservationSource: resolved.source } : {}
+  }
+  const someOutOnlyByManagedExclusion = (
+    managed: readonly string[] = managedRoutingExcludedProfileIds(),
+    profiles: readonly ProfileConfig[] = getEffectiveProfiles(finalConfig.profiles),
+  ): boolean => {
     const manual = new Set(canonicalRoutingExcludedProfileIds(profiles, parseRoutingExcludedProfiles(getSetting("routingExcludedProfiles"))))
     const held = new Set(routingHeldProfileIdsFor(profiles))
     return canonicalRoutingExcludedProfileIds(profiles, managed)
@@ -1377,7 +1451,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       profiles,
       defaultProfile: finalConfig.defaultProfile,
       activeProfile: getActiveProfileId(),
-      excludedProfileIds: routingUnavailableProfileIds(),
+      excludedProfileIds: pointerUnavailableProfileIdsFor(profiles),
     })
     if (!replacement.change) return
     applyActiveProfile(replacement.profileId, { source: "routing-exclusions" })
@@ -2021,7 +2095,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       sdk: rateLimitStore.getAll(profileId),
       oauth: oauth && {
         fetchedAt: oauth.fetchedAt,
-        extraUsageEnabled: oauth.extraUsage?.isEnabled === true,
         windows: oauth.windows,
       },
     }, Date.now())
@@ -2218,16 +2291,20 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     noCvp?: (id: string) => boolean
     /** The exclusions that applied when they are not the general ones (cvp work). */
     excluded?: readonly string[]
+    /** Outside the request's set (a CVP holder for restricted work): never a candidate, so left out. */
+    outside?: (id: string) => boolean
   }): NoRoutableProfile[] {
     const excluded = new Set(input.excluded ?? routingExcludedProfileIds())
     const held = new Set(routingHeldProfileIds())
+    const preserved = cybersecPreservedProfileIds()
     const now = Date.now()
     const benchedUntil = new Map(priorityExhaustion.snapshot().map(e => [e.id, e.until]))
     const modelBenchedUntil = new Map(priorityExhaustion.modelSnapshot()
       .filter(e => e.modelFamily === input.modelFamily)
       .map(e => [e.id, e.until]))
     return getEffectiveProfiles(finalConfig.profiles).flatMap(({ id }): NoRoutableProfile[] => {
-      if (excluded.has(id)) return [{ id, reason: "excluded", resetsAt: knownUsageReset(id, now) }]
+      if (input.outside?.(id)) return []
+      if (excluded.has(id)) return [{ id, reason: "excluded", resetsAt: preserved.has(id) ? null : knownUsageReset(id, now) }]
       if (held.has(id)) return [{ id, reason: "held", resetsAt: knownUsageReset(id, now) }]
       if (input.noCvp?.(id)) return [{ id, reason: "no_cvp", resetsAt: null }]
       const reserve = input.reserveHold(id)
@@ -2924,6 +3001,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   ) => {
     const requestStartAt = requestMeta.queueEnteredAt
     const routingRequire = routingRequireOf(c.req.header(ROUTING_REQUIRE_HEADER))
+    const cybersecPreservation = cybersecPreservationTelemetry(c.req.raw.headers)
     const attribution = isMeridianWarm(c.req.raw.headers) ? meridianWarmAttribution : readClientAttribution(c.req.raw.headers)
     const requestSignal = options.turnWatchdogSignal
       ? AbortSignal.any([c.req.raw.signal, options.turnWatchdogSignal])
@@ -3249,6 +3327,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           claudeLog("profile.pin_unknown", { requestId: requestMeta.requestId, profile: unknownPin })
           return unknownProfileResponse(unknownPin)
         }
+        const cacheTtl = cacheTtlFromHeader(c.req.header(CACHE_TTL_HEADER))
+        if (!cacheTtl.ok) {
+          claudeLog("cache_ttl.invalid", { requestId: requestMeta.requestId })
+          return invalidCacheTtlResponse()
+        }
         const body = options.body
         // #874: `max_tokens` is required on /v1/messages and is a hard cap on
         // output, but nothing on this path ever read it. Honour it through the
@@ -3368,22 +3451,35 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // cvp pointer, past the cvp managed list. A pin, a warm and a priority
         // hop (whose candidates were already chosen) are exempt from that
         // routing; a pin is still refused below when its account lacks CVP.
+        // `restricted` limits unpinned work to accounts whose map shows access
+        // on no model, under the general switcher's own order, pointer and
+        // lists; a pin to a holder is refused below.
         const requirements = parseRoutingRequirements(c.req.header(ROUTING_REQUIRE_HEADER))
-        if (requirements.unknown.length > 0) {
-          return c.json({
-            type: "error",
-            error: { type: "invalid_request_error", message: `${ROUTING_REQUIRE_HEADER}: unknown requirement ${requirements.unknown.join(", ")}` },
-          }, 400)
+        if (requirements.error !== null) {
+          return c.json({ type: "error", error: { type: "invalid_request_error", message: requirements.error } }, 400)
+        }
+        const preservation = resolveCybersecPreservation(c.req.header(CYBERSEC_PRESERVATION_HEADER), cybersecPreservationDefault())
+        if (preservation.error !== null) {
+          return c.json({ type: "error", error: { type: "invalid_request_error", message: preservation.error } }, 400)
         }
         const cvpModel = typeof body.model === "string" ? body.model : ""
-        const requireCvp = requirements.cvp && !warmProfileId && !options.forcedProfileId && !c.req.header("x-meridian-profile")
+        const unpinnedWork = !warmProfileId && !options.forcedProfileId && !c.req.header("x-meridian-profile")
+        const requireCvp = requirements.cvp && unpinnedWork
+        const requireRestricted = requirements.restricted && unpinnedWork
+        // Unpinned work with no requirement meets the supervisor's
+        // cybersec-preserved exclusions only while its preservation (the
+        // header, else the instance default) is on. cvp and restricted work,
+        // pins, warms and hops meet the lists as written.
+        const plainWork = unpinnedWork && requirements.known.length === 0
+        const preserveHolders = !plainWork || preservation.value === "on"
+        const generalManaged = managedRoutingExcludedProfileIdsFor(preserveHolders)
         const attestedModel = isPoolRouting(routingMode) && !requirements.cvp && !requestedProfileId && !forcedProfileId() &&
           c.req.header("x-meridian-route-refusal") === "1" &&
           c.req.header("x-request-id") === requestMeta.requestId &&
           /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(requestMeta.requestId) &&
           isExactClaudeWireModel(cvpModel) ? cvpModel : undefined
         const freshFleetEvidence = () => managedExclusionEvidence && capacityObservationIsFresh(managedExclusionEvidence.observedAt, Date.now())
-          ? managedExclusionEvidence.profiles : undefined
+          ? managedExclusionEvidence : undefined
         const lacksCvp = requireCvp ? (id: string) => !cvpActive(id, cvpModel) : undefined
         // What took a profile out of this request's routing, when cvp work's
         // own list applies instead of the general managed one.
@@ -3400,13 +3496,41 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             profiles,
           }))
         }
+        // Restricted work never sees a CVP holder: the pool it routes, refuses
+        // and attests over is the rest, so a holder's resets never name its wait.
+        const claudePool = getEffectiveProfiles(finalConfig.profiles)
+        const poolIds = claudePool.length > 0 ? claudePool.map(p => p.id) : [resolveProfile(finalConfig.profiles, finalConfig.defaultProfile).id]
+        const restrictedIds = requireRestricted ? new Set(poolIds.filter(id => !holdsCvpAccess(id))) : undefined
+        const outsideRestricted = restrictedIds ? (id: string) => !restrictedIds.has(id) : undefined
+        const routingPool = restrictedIds ? claudePool.filter(p => restrictedIds.has(p.id)) : claudePool
+        // The exclusions a refusal names when they are not the general lists
+        // as written: cvp work's own, or those plain work met with
+        // preservation off.
+        const requestExcluded = cvpExcluded ?? (preserveHolders ? undefined
+          : canonicalRoutingExcludedProfileIds(claudePool, mergeRoutingExcludedProfiles(userRoutingExcludedProfileIds(), generalManaged)))
+        const refuseNoRestricted = (sessionKey: string | null, lead: string, profiles: NoRoutableProfile[]): Response => {
+          claudeLog("routing.no_restricted", { routing: routingMode })
+          return noRoutableAccountResponse(noRoutableAccount({
+            requestId: requestMeta.requestId,
+            sessionKey,
+            routing: routingMode,
+            lead,
+            reason: "no_restricted",
+            lastTried: null,
+            profiles,
+          }))
+        }
+        if (restrictedIds && restrictedIds.size === 0) {
+          return refuseNoRestricted(null, "every profile holds CVP access, which restricted work never reaches",
+            poolIds.map(id => ({ id, reason: "no_restricted", resetsAt: null })))
+        }
         const routingAccess = evaluateRoutingProfileAccess({
-          profiles: getEffectiveProfiles(finalConfig.profiles),
+          profiles: routingPool,
           defaultProfile: finalConfig.defaultProfile,
           purpose: warmProfileId ? "warm" : "work",
           explicitProfileId: requestedProfileId,
           excludedProfileIds: userRoutingExcludedProfileIds(),
-          managedExcludedProfileIds: requireCvp ? cvpManagedExcludedProfileIds() : managedRoutingExcludedProfileIds(),
+          managedExcludedProfileIds: requireCvp ? cvpManagedExcludedProfileIds() : generalManaged,
           heldProfileIds: routingHeldProfileIds(),
         })
         switch (routingAccess.access.kind) {
@@ -3415,7 +3539,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           case "explicit_held":
             return profileHeldResponse(routingAccess.access.profileId)
           case "no_eligible_profiles": {
-            if (!someOutOnlyByManagedExclusion(requireCvp ? cvpManagedExcludedProfileIds() : undefined)) return noEligibleProfilesResponse()
+            if (!someOutOnlyByManagedExclusion(requireCvp ? cvpManagedExcludedProfileIds() : generalManaged, routingPool)) return noEligibleProfilesResponse()
             claudeLog("routing.managed_exclusion_refused", { routing: routingMode })
             const reserves = usageReserves()
             const refusal = noRoutableAccount({
@@ -3428,16 +3552,20 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               profiles: unroutableProfiles({
                 modelFamily: claudeModelFamily(typeof body.model === "string" ? body.model : "sonnet"),
                 reserveHold: id => claudeReserveHold(id, reserves),
-                excluded: cvpExcluded,
+                excluded: requestExcluded,
+                outside: outsideRestricted,
               }),
             })
             const fleetEvidence = freshFleetEvidence()
             if (attestedModel && fleetEvidence) {
-              const pool = getEffectiveProfiles(finalConfig.profiles)
-              const managed = new Set(canonicalRoutingExcludedProfileIds(pool, managedRoutingExcludedProfileIds()))
+              const pool = routingPool
+              const managed = new Set(canonicalRoutingExcludedProfileIds(pool, generalManaged))
               const manual = new Set(canonicalRoutingExcludedProfileIds(pool, userRoutingExcludedProfileIds()))
               const held = new Set(routingHeldProfileIds())
-              if (pool.length > 0 && pool.every(({ id }) => !manual.has(id) && !held.has(id) && managed.has(id) && fleetEvidence.has(id))) {
+              // A policy reason covers an account but proves nothing spent:
+              // some account must prove capacity for the pool to be exhausted.
+              if (pool.length > 0 && pool.every(({ id }) => !manual.has(id) && !held.has(id) && managed.has(id) && fleetEvidence.profiles.has(id)) &&
+                pool.some(({ id }) => fleetEvidence.reasons.get(id) !== POLICY_PRESERVED_REASON)) {
                 refusal.error.route_refusal = { version: 1, phase: "before_inference", sent: false,
                   provider: "claude", model: attestedModel, reason: "quota_exhausted" }
               }
@@ -3460,16 +3588,30 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           claudeLog("routing.pin_no_cvp", { profile: pinnedForCvp, model: normalizeCvpModel(cvpModel) })
           return profileNoCvpResponse(pinnedForCvp, normalizeCvpModel(cvpModel))
         }
+        // A pin carrying `restricted` to an account the map shows holding CVP
+        // access on any model is refused unsent; one with no reading is sent.
+        const pinnedForRestricted = requirements.restricted && !warmProfileId && !options.forcedProfileId ? c.req.header("x-meridian-profile") : undefined
+        const restrictedPin = pinnedForRestricted !== undefined ? findProfileByIdOrAlias(claudePool, pinnedForRestricted)?.id : undefined
+        if (restrictedPin !== undefined && holdsCvpAccess(restrictedPin)) {
+          claudeLog("routing.pin_has_cvp", { profile: restrictedPin })
+          return profileHasCvpResponse(restrictedPin)
+        }
+        // A pointer this request keeps off as cybersec-preserved is passed for
+        // the first eligible in the general order, as restricted work passes
+        // one on a holder.
+        const preservedIds = cybersecPreservedProfileIds()
+        const preservedOut = (id: string) => plainWork && preserveHolders && preservedIds.has(id) && routingAccess.excludedProfileIds.includes(id)
         // Priority mode (opt-in): unpinned requests are dispatched across the
         if (isPoolRouting(routingMode) && !options.forcedProfileId && !c.req.header("x-meridian-profile")) {
-          const effectivePool = getEffectiveProfiles(finalConfig.profiles)
+          const effectivePool = routingPool
           if (effectivePool.length > 1) {
             const { order: configuredOrder, unknown: notClaude } = resolvePriorityOrder(
               effectivePool.map(p => p.id),
               requireCvp ? cvpProfileOrderSetting() : priorityProfileOrderSetting(),
             )
-            // The saved order lists ChatGPT seats as well; those are not typos.
-            const unknown = notClaude.filter(id => !chatGptProfiles?.resolve(id))
+            // The saved order lists ChatGPT seats as well, and for restricted
+            // work the CVP holders it leaves out; those are not typos.
+            const unknown = notClaude.filter(id => !chatGptProfiles?.resolve(id) && !claudePool.some(p => p.id === id))
             if (unknown.length > 0) claudeLog("priority.unknown_order_ids", { unknown })
             const allowedOrder = filterEligibleProfileIds(configuredOrder, routingAccess.excludedProfileIds)
             const eligibleOrder = lacksCvp ? allowedOrder.filter(id => !lacksCvp(id)) : allowedOrder
@@ -3480,7 +3622,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 modelFamily: poolModelFamily,
                 reserveHold: id => claudeReserveHold(id, reserves),
                 noCvp: lacksCvp,
-                excluded: cvpExcluded,
+                excluded: requestExcluded,
               }))
             }
             // Upstream's opt-in weekly reserve (#1484) passes a holding profile
@@ -3505,7 +3647,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             const unavailable = (id: string) => benched(id) || weeklyHolds.has(id) || heldBy(id) !== null
             const extraUsagePolicy = getClaudeExtraUsagePolicy(process.env.MERIDIAN_CLAUDE_EXTRA_USAGE ?? getSetting("claudeExtraUsage"))
             const extraUsageOff = (id: string) => extraUsagePolicy === "never" && profileDrawsExtraUsage(id)
-            const describeUnroutable = () => unroutableProfiles({ modelFamily, reserveHold: heldBy, weeklyHolds, extraUsageOff, noCvp: lacksCvp, excluded: cvpExcluded })
+            const describeUnroutable = () => unroutableProfiles({ modelFamily, reserveHold: heldBy, weeklyHolds, extraUsageOff, noCvp: lacksCvp, excluded: requestExcluded, outside: outsideRestricted })
             const extraUsage = orderForExtraUsage(
               allReserveHeld ? eligibleOrder : routable,
               extraUsagePolicy,
@@ -3678,6 +3820,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               if (retainOnlyProfile !== undefined && lacksCvp?.(retainOnlyProfile)) {
                 return refuseNoCvp(sessionKey, describeUnroutable())
               }
+              if (retainOnlyProfile !== undefined && outsideRestricted?.(retainOnlyProfile)) {
+                return refuseNoRestricted(sessionKey, "the conversation's account holds CVP access, which restricted work never reaches",
+                  [{ id: retainOnlyProfile, reason: "no_restricted", resetsAt: null }, ...describeUnroutable()])
+              }
               if (retainOnlyProfile !== undefined && !eligibleOrder.includes(retainOnlyProfile)) {
                 return c.json({
                   type: "error",
@@ -3707,15 +3853,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               }
               if (attestPool) {
                 const fleetEvidence = freshFleetEvidence()
-                const managed = new Set(canonicalRoutingExcludedProfileIds(effectivePool, managedRoutingExcludedProfileIds()))
+                const managed = new Set(canonicalRoutingExcludedProfileIds(effectivePool, generalManaged))
                 const manual = new Set(canonicalRoutingExcludedProfileIds(effectivePool, userRoutingExcludedProfileIds()))
                 const held = new Set(routingHeldProfileIds())
                 const eligible = new Set(eligibleOrder)
                 const now = Date.now()
                 const profiles = effectivePool.flatMap((profile): NoRoutableProfile[] => {
                   if (manual.has(profile.id) || held.has(profile.id)) return []
-                  if (managed.has(profile.id) && !eligible.has(profile.id) && fleetEvidence?.has(profile.id)) {
-                    return [{ id: profile.id, reason: "excluded", resetsAt: knownUsageReset(profile.id, now) }]
+                  if (managed.has(profile.id) && !eligible.has(profile.id) && fleetEvidence?.profiles.has(profile.id)) {
+                    return [{ id: profile.id, reason: "excluded",
+                      resetsAt: fleetEvidence.reasons.get(profile.id) === POLICY_PRESERVED_REASON ? null : knownUsageReset(profile.id, now) }]
                   }
                   if (!eligible.has(profile.id) || (profile.type ?? "claude-max") !== "claude-max") return []
                   const resetsAt = freshPlanExhaustion({ now, policy: extraUsagePolicy,
@@ -3734,10 +3881,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 // cvp work is led by the cvp pointer, never the general one, and
                 // only while it qualifies: chooseActivePriorityCandidates would
                 // put any head first, eligible or not.
+                // Restricted and preserving work keep the general pointer while
+                // it is in their set, else take the first in the general order.
                 const cvpPointer = getSetting("cvpActiveProfile")
+                const generalActive = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile).id
                 const activeId = requireCvp
                   ? (cvpPointer !== undefined && order.includes(cvpPointer) ? cvpPointer : order[0]!)
-                  : resolveProfile(finalConfig.profiles, finalConfig.defaultProfile).id
+                  : outsideRestricted?.(generalActive) || preservedOut(generalActive) ? order[0]! : generalActive
                 candidates = retainOnlyProfile
                   ? [retainOnlyProfile]
                   : [
@@ -3821,10 +3971,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // excluded account was already refused above and never gets this far.
         const eligibleProfileIds = new Set(routingAccess.profiles.map(p => p.id))
         if (eligibleProfileIds.size > 0 && !eligibleProfileIds.has(profile.id)) {
+          // Restricted and preserving work replace a pointer outside their set
+          // the way the general switcher orders accounts.
           profile = resolveProfile(
             finalConfig.profiles,
             finalConfig.defaultProfile,
-            routingAccess.profiles[0]!.id,
+            requireRestricted || preservedOut(profile.id)
+              ? resolvePriorityOrder([...eligibleProfileIds], priorityProfileOrderSetting()).order[0]!
+              : routingAccess.profiles[0]!.id,
             stickyOptions
           )
         }
@@ -3861,7 +4015,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 lead: "every eligible profile is held back by its usage reserve",
                 reason: "reserve_held",
                 lastTried: null,
-                profiles: unroutableProfiles({ modelFamily, reserveHold: id => holds.get(id) ?? null }),
+                profiles: unroutableProfiles({ modelFamily, reserveHold: id => holds.get(id) ?? null, excluded: requestExcluded, outside: outsideRestricted }),
               }))
             }
             claudeLog("routing.usage_reserve", { from: profile.id, to: next })
@@ -3890,7 +4044,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               modelFamily: claudeModelFamily(cvpModel || "sonnet"),
               reserveHold: id => claudeReserveHold(id, reserves, now),
               noCvp: lacksCvp,
-              excluded: cvpExcluded,
+              excluded: requestExcluded,
             }))
           }
           if (next !== profile.id) {
@@ -3964,9 +4118,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // the lineage and also covers an auxiliary fork: the fork still reads
         // the conversation's cache (TTL is not part of a cache hit), and the
         // tail only it writes, which no later turn of the conversation reads,
-        // is written at the cheaper 5-minute rate.
-        const envOverrides = requestMeta.auxiliaryRequest
-          ? { ...explicitModelPin(requestedModel), FORCE_PROMPT_CACHING_5M: "1" }
+        // is written at the cheaper 5-minute rate. Other requests may also
+        // opt in to the same pin with x-meridian-cache-ttl.
+        const cacheTtlEnv = requestMeta.auxiliaryRequest ? { FORCE_PROMPT_CACHING_5M: "1" } : cacheTtl.env
+        const envOverrides = cacheTtlEnv
+          ? { ...explicitModelPin(requestedModel), ...cacheTtlEnv }
           : explicitModelPin(requestedModel)
         // workingDirectory = SDK subprocess cwd (must exist on the proxy host).
         // clientWorkingDirectory = the client's local path (may not exist here);
@@ -4743,6 +4899,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             requestId: requestMeta.requestId,
             clientSessionId: requestMeta.clientSessionId,
             routingRequire,
+            ...cybersecPreservation,
             timestamp: Date.now(),
             adapter: adapter.name,
             model,
@@ -6858,6 +7015,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
             requestId: requestMeta.requestId,
             clientSessionId: requestMeta.clientSessionId,
             routingRequire,
+            ...cybersecPreservation,
             timestamp: Date.now(),
             adapter: adapter.name,
             profileId: profile.id,
@@ -7485,7 +7643,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               const queueWaitMs = totalQueueWaitMs(requestMeta)
               observeStreamFailure(() => telemetryStore.record({
                 ...attribution,
-                requestId: requestMeta.requestId, timestamp: Date.now(), adapter: adapter.name, routingRequire,
+                requestId: requestMeta.requestId, timestamp: Date.now(), adapter: adapter.name, routingRequire, ...cybersecPreservation,
                 clientSessionId: requestMeta.clientSessionId,
                 profileId: profile.id, routeKind, routeGroupId, routeAttempt, requestSource, model,
                 requestModel: body.model || undefined, resolvedModel: resolvedHaikuModel(), mode: "stream", isResume,
@@ -9076,6 +9234,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   requestId: requestMeta.requestId,
                   clientSessionId: requestMeta.clientSessionId,
                   routingRequire,
+                  ...cybersecPreservation,
                   timestamp: Date.now(),
                   adapter: adapter.name,
             profileId: profile.id,
@@ -9628,6 +9787,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   requestId: requestMeta.requestId,
                   clientSessionId: requestMeta.clientSessionId,
                   routingRequire,
+                  ...cybersecPreservation,
                   timestamp: Date.now(),
                   adapter: adapter.name,
                   profileId: profile.id,
@@ -9783,6 +9943,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                   requestId: requestMeta.requestId,
                   clientSessionId: requestMeta.clientSessionId,
                   routingRequire,
+                  ...cybersecPreservation,
                   timestamp: Date.now(),
                   adapter: adapter.name,
                   profileId: profile.id,
@@ -9863,6 +10024,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
                 requestId: requestMeta.requestId,
                 clientSessionId: requestMeta.clientSessionId,
                 routingRequire,
+                ...cybersecPreservation,
                 timestamp: Date.now(),
                 adapter: adapter.name,
                 profileId: profile.id,
@@ -10108,6 +10270,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           requestId: requestMeta.requestId,
           clientSessionId: requestMeta.clientSessionId,
           routingRequire,
+          ...cybersecPreservation,
           timestamp: Date.now(),
           adapter: adapter.name,
           profileId: attributedProfileId ?? resolvedProfileId,
@@ -10458,6 +10621,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
               timestamp: Date.now(),
               adapter: adapter.name,
               routingRequire: routingRequireOf(c.req.header(ROUTING_REQUIRE_HEADER)),
+              ...cybersecPreservationTelemetry(c.req.raw.headers),
               model: "unknown",
               requestModel: undefined,
               mode: "non-stream",
@@ -10591,20 +10755,6 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     return chatGptUsageRefresh
   }
 
-  // Once a reset credit's consume went out, the seat is read again so the next
-  // quota read and the answer's `resetsLeft` show the credit spent. A refresh
-  // already running may have read the seat before the consume, so it finishes
-  // first; then the seat's cached reading is dropped and read anew.
-  const rereadSeatAfterReset = async (seat: string): Promise<CodexResetCredits | null> => {
-    const startedAt = Date.now()
-    while (chatGptUsageRefresh) await chatGptUsageRefresh
-    forgetCodexUsage(seat)
-    await refreshChatGptUsage(true)
-    const entry = chatGptUsage?.entries.find(candidate => candidate.id === seat)
-    return entry && !entry.error && !entry.stale && entry.fetchedAt !== null && entry.fetchedAt >= startedAt ? entry.resetCredits : null
-  }
-  const chatGptResets = chatGptSource ? createChatGptResetRedeemer({ source: chatGptSource, reread: rereadSeatAfterReset }) : undefined
-
   // What /v1/models, /providers and the Fallback Model choices offer: the
   // backend's own model catalog (chatgpt/catalog.ts), read hourly off the
   // request path. Routing never consults it. It is read for the newest Codex
@@ -10657,6 +10807,52 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     spent: (profileId) => spentProfiles.get(profileId),
     freeSeatOrder: () => getChatGptFeatures().freeSeatOrder,
     renewalHours: (seat) => getChatGptFeatures().seatRenewalHours[seat] ?? null,
+  }) : undefined
+  // Banked resets are spent only by the instance that owns the seats'
+  // credentials (chatgpt/resetRedeem.ts); every other instance answers not_owned.
+  const chatGptResetRedeemer = chatGptSource?.mode === "owned" ? createResetRedeemer({
+    source: chatGptSource,
+    ledgerPath: chatGptResetLedgerPath(chatGptStorePath()),
+    canRedeem: () => !isCredentialsReadOnly() && chatGptSource.isServing(),
+  }) : undefined
+  // A redeemed reset clears the seat's windows: drop what benched it for its
+  // quota and the windows its last response reported (backends/chatgpt.ts
+  // resetCleared), and read its usage again so routing and the pages see it
+  // serve. A refresh already running may have read the seat before the reset,
+  // so it finishes first.
+  const afterChatGptReset = async (profileId: string, seat: string): Promise<void> => {
+    spentProfiles.forget(profileId)
+    chatGptBackend?.resetCleared(seat)
+    while (chatGptUsageRefresh) await chatGptUsageRefresh
+    forgetCodexUsage(seat)
+    await refreshChatGptUsage(true)
+  }
+  // `POST /v1/usage/quota/reset` for a seat: one redemption per profile in
+  // flight, and a dispatched outcome replayed per request ID (quotaReset.ts).
+  const chatGptQuotaResets = new QuotaResetLedger<ChatGptResetResult>()
+  // Plans every seat's banked resets from its latest usage reading and, with
+  // auto-redeem on, spends the due ones (chatgpt/resetScheduler.ts). Ticked by
+  // startProxyServer; its events go on /profiles/events.
+  const appendResetEvent = (event: ResetEvent): void => {
+    const profile = chatGptProfiles?.profileIdFor(event.seat) ?? event.seat
+    failoverEvents.append({
+      kind: event.kind, profile, servedBy: null, reason: event.outcome ?? event.trigger, routing: "active",
+      sessionKey: null, internalHop: false, until: null, limit: null, provider: "chatgpt",
+      reset: { creditKey: event.creditKey, expiresAt: event.expiresAt, trigger: event.trigger, earliestRedeemAt: event.earliestRedeemAt, outcome: event.outcome, error: event.error },
+    })
+    claudeLog(`profile.${event.kind}`, { profile, provider: "chatgpt", trigger: event.trigger, outcome: event.outcome, expiresAt: event.expiresAt })
+  }
+  const chatGptResetScheduler = chatGptResetRedeemer ? createResetScheduler({
+    redeemer: chatGptResetRedeemer,
+    readings: () => (chatGptUsage?.entries ?? []).filter(entry => entry.fetchedAt !== null && !entry.error).map(entry => ({
+      seat: entry.id, windows: entry.windows, credits: entry.resetCredits?.credits ?? null,
+      applicable: entry.resetCredits?.applicableAvailableCount ?? null,
+    })),
+    refresh: () => refreshChatGptUsage(),
+    settings: () => resetAutoRedeemSettings(getChatGptFeatures()),
+    emit: appendResetEvent,
+    redeemed: seat => afterChatGptReset(chatGptProfiles?.profileIdFor(seat) ?? seat, seat),
+    log: plog,
   }) : undefined
   const claudeProfileIds = (): string[] => listProfiles(finalConfig.profiles, finalConfig.defaultProfile).map(p => p.id)
   /**
@@ -10901,14 +11097,22 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const unpinnedPool = () => isPoolRouting(getRoutingMode(process.env.MERIDIAN_ROUTING ?? getSetting("routing"))) &&
         !forcedProfileId() && getClaudeExtraUsagePolicy(process.env.MERIDIAN_CLAUDE_EXTRA_USAGE ?? getSetting("claudeExtraUsage")) !== "immediately"
       const requirements = parseRoutingRequirements(c.req.header(ROUTING_REQUIRE_HEADER))
+      const preservation = resolveCybersecPreservation(c.req.header(CYBERSEC_PRESERVATION_HEADER), cybersecPreservationDefault())
       if (!isExactClaudeWireModel(model) || !normalizeEffort(variant) || !unpinnedPool() ||
-        c.req.header("x-meridian-profile") !== undefined || requirements.cvp || requirements.unknown.length > 0) {
+        c.req.header("x-meridian-profile") !== undefined || requirements.cvp || requirements.error !== null || preservation.error !== null) {
         return c.json(routeAvailability(query, [], now))
       }
       const family = claudeModelFamily(model)
+      // Restricted work's return is judged over the accounts it may reach.
+      const returnPool = () => requirements.restricted
+        ? getEffectiveProfiles(finalConfig.profiles).filter(p => !holdsCvpAccess(p.id))
+        : getEffectiveProfiles(finalConfig.profiles)
+      // A plain return is judged under the request's preservation; restricted
+      // work keeps off every holder whatever it says.
       const pool = () => evaluateRoutingProfileAccess({
-        profiles: getEffectiveProfiles(finalConfig.profiles), defaultProfile: finalConfig.defaultProfile, purpose: "work",
-        excludedProfileIds: userRoutingExcludedProfileIds(), managedExcludedProfileIds: managedRoutingExcludedProfileIds(),
+        profiles: returnPool(), defaultProfile: finalConfig.defaultProfile, purpose: "work",
+        excludedProfileIds: userRoutingExcludedProfileIds(),
+        managedExcludedProfileIds: managedRoutingExcludedProfileIdsFor(requirements.restricted || preservation.value === "on"),
         heldProfileIds: routingHeldProfileIds(),
       })
       const observed = await Promise.all(pool().profiles.flatMap(profile => {
@@ -11278,6 +11482,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const profileIds = orderableProfileIds()
     const cvpEffectiveOrder = resolvePriorityOrder(claudeProfileIds(), cvpProfileOrderSetting()).order
     const cvpHolders = cvpHoldersByModel(cvpEffectiveOrder)
+    const restrictedProfiles = resolvePriorityOrder(claudeProfileIds(), priorityProfileOrderSetting()).order.filter(id => !holdsCvpAccess(id))
     return c.json({
       routing: getRoutingMode(process.env.MERIDIAN_ROUTING ?? getSetting("routing")),
       modes: ROUTING_MODES,
@@ -11301,9 +11506,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       cvpManagedExcludedProfiles: cvpManagedExcludedProfileIds(),
       cvpHolders: cvpHolders.holders,
       cvpInferredHolders: cvpHolders.inferred,
+      // What `x-meridian-require: restricted` work may reach: the profiles
+      // whose map shows CVP access on no model, in the general order.
+      restrictedProfiles,
+      // Whether plain work without `x-meridian-cybersec-preservation` keeps
+      // off the profiles the supervisor's evidence names cybersec-preserved.
+      cybersecPreservationDefault: cybersecPreservationDefault(),
+      cybersecPreservedProfiles: [...cybersecPreservedProfileIds()],
       // What a supervisor may rely on this build doing; read rather than
       // guessed from a version, which forks share.
-      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", "cvp-organization-inference", "forced-active-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh"],
+      capabilities: ["managed-exclusion-no-routable", "managed-exclusion-evidence-v1", "managed-exclusion-cybersec-preserved", "cybersec-preservation-per-request", "managed-chatgpt-exclusion-evidence-v1", "profile-model-list", "pin-bypasses-managed-exclusion", "cvp-routing", "cvp-order", "cvp-organization-inference", "restricted-routing", "forced-active-profile", "managed-exclusion-reasons", "usage-refresh", "profile-refresh"],
       profiles: profileIds,
       saved: {
         routing: getSetting("routing") ?? null,
@@ -11336,6 +11548,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       cvpProfileOrder?: unknown
       cvpActiveProfile?: unknown
       cvpManagedExcludedProfiles?: unknown
+      cybersecPreservationDefault?: unknown
     }
     try { body = await c.req.json() } catch { return c.json({ error: "Invalid JSON" }, 400) }
     // One form submits routing, order and exclusions together, so a later
@@ -11425,6 +11638,13 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       }
       updates.cvpManagedExcludedProfiles = parseRoutingExcludedProfiles(body.cvpManagedExcludedProfiles)
     }
+    // `null` clears it, which reads as on.
+    if (body.cybersecPreservationDefault !== undefined) {
+      if (body.cybersecPreservationDefault !== null && typeof body.cybersecPreservationDefault !== "boolean") {
+        return c.json({ error: "cybersecPreservationDefault must be a boolean or null" }, 400)
+      }
+      updates.cybersecPreservationDefault = body.cybersecPreservationDefault ?? undefined
+    }
     let evidence: ManagedExclusionEvidence | undefined
     if (body.routingManagedExclusionEvidence !== undefined) {
       if (!isSameOriginRequest(c.req.raw)) return c.json({ error: "Managed exclusion evidence requires a same-origin request" }, 403)
@@ -11467,7 +11687,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     // is forced past a supervisor any more.
     if (updates.allowForcingForbiddenProfile === false && getSetting("forcedActiveProfile") !== undefined) {
       releaseForcedProfile("setting_off")
-    } else if (body.routingExcludedProfiles !== undefined || body.routingManagedExcludedProfiles !== undefined || body.routingHeldProfiles !== undefined) {
+    } else if (body.routingExcludedProfiles !== undefined || body.routingManagedExcludedProfiles !== undefined || body.routingHeldProfiles !== undefined ||
+      body.routingManagedExclusionEvidence !== undefined || body.cybersecPreservationDefault !== undefined) {
       reconcileActiveProfileWithExclusions()
     }
     plog(`[PROXY] Routing settings updated: routing=${getSetting("routing") ?? "active"} order=${(getSetting("profileOrder") ?? []).join(",") || "(config order)"}`)
@@ -12065,24 +12286,14 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const healthStore = healthProfile.type === "claude-max"
         ? createPlatformCredentialStore(profileEnvOverrides?.CLAUDE_CONFIG_DIR ? { claudeConfigDir: profileEnvOverrides.CLAUDE_CONFIG_DIR } : undefined)
         : undefined
-      const auth = await reconcileClaudeProfileAuth(await getInstanceAuthStatus(
-          healthProfile.id !== "default" ? healthProfile.id : undefined,
-          profileEnvOverrides
-        ), healthProfile, healthStore)
+      const healthAuthKey = healthProfile.id !== "default" ? healthProfile.id : undefined
+      const { auth, state: loginState } = await reconcileClaudeProfileAuth(
+        await getInstanceAuthStatus(healthAuthKey, profileEnvOverrides),
+        healthProfile,
+        { check: getAuthCacheInfo(healthAuthKey), egressUnreachable: upstreamSnapshot().claude.state === "unreachable", store: healthStore },
+      )
       if (!servesClaude(auth)) return replyHealth(c, null, 200)
-      if (!auth) {
-        return replyHealth(c, {
-          status: "degraded",
-          version: serverVersion,
-          backend: finalConfig.backend ?? "claude",
-          ...healthHostname(),
-          upstream: upstreamSnapshot(),
-          build: currentBuild(),
-          error: "Could not verify auth status",
-          mode: envBool("PASSTHROUGH") ? "passthrough" : "internal",
-        }, 200)
-      }
-      if (!auth.loggedIn) {
+      if (loginState === "needs_login") {
         return replyHealth(c, {
           status: "unhealthy",
           version: serverVersion,
@@ -12091,8 +12302,25 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
           upstream: upstreamSnapshot(),
           build: currentBuild(),
           error: "Not logged in. Run: claude login",
-          auth: { loggedIn: false }
+          auth: { loggedIn: false, loginState },
         }, 503)
+      }
+      // A remembered negative answer the latest check could not confirm is
+      // no logout: degraded, like no answer at all, never 503.
+      if (auth?.loggedIn !== true) {
+        return replyHealth(c, {
+          status: "degraded",
+          version: serverVersion,
+          backend: finalConfig.backend ?? "claude",
+          ...healthHostname(),
+          upstream: upstreamSnapshot(),
+          build: currentBuild(),
+          error: loginState === "provider_unreachable"
+            ? "Cannot reach the provider, so the login could not be checked"
+            : "Could not verify auth status",
+          auth: { loggedIn: null, loginState },
+          mode: envBool("PASSTHROUGH") ? "passthrough" : "internal",
+        }, 200)
       }
       // Resolved Claude executable + which step produced it. Diagnostic
       // surface for "the SDK is spawning the wrong claude" issues (#478).
@@ -12139,6 +12367,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         build: currentBuild(),
         auth: {
           loggedIn: true,
+          loginState,
           email: auth.email,
           subscriptionType: auth.subscriptionType,
           organizationName: organizationNames()[healthProfile.id]?.name ?? null,
@@ -12176,6 +12405,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
 
   // --- Profile management routes ---
 
+  const profileDisplayAuth = new ClaudeProfileDisplayAuth()
   app.get("/profiles/list", async (c) => {
     const listedProfiles = listProfiles(finalConfig.profiles, finalConfig.defaultProfile)
     // listProfiles marks an active profile with no knowledge of work
@@ -12185,7 +12415,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const availableProfileIds = listedProfiles.length > 0
       ? listedProfiles.map(profile => profile.id)
       : ["default"]
-    const excludedProfileIds = routingUnavailableProfileIdsFor(
+    const excludedProfileIds = pointerUnavailableProfileIdsFor(
       listedProfiles.length > 0 ? getEffectiveProfiles(finalConfig.profiles) : [],
     )
     const eligibleProfileIds = filterEligibleProfileIds(
@@ -12272,7 +12502,24 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const lifecycle = profileStore && stored
         ? observeCredentialInBackground(profileStore.refreshKey, stored)
         : undefined
-      const loggedOut = authLifecycleLoggedOut(lifecycle, stored?.accessTokenExpiresAt, expiryObservedAt)
+      const authObservedAt = Date.now()
+      const loginState = profileDisplayAuth.reconcile({
+        profileId: p.id,
+        state: profileLoginState({
+          loggedIn: auth?.loggedIn,
+          presence,
+          loggedOut: storedLoginLoggedOut(lifecycle, stored, authObservedAt),
+          checkFailed: authCheckUncertain(cacheInfo) || !auth,
+          checkUnreachable: cacheInfo.providerUnreachable,
+          egressUnreachable: claudeReachability.snapshot().state === "unreachable",
+        }),
+        cliLoggedIn: auth?.loggedIn,
+        lastCliSuccessAt: cacheInfo.lastSuccessAt,
+        storeKey: profileStore?.refreshKey,
+        stored,
+        retainCliPositive: usesMacosCredentialStore(),
+        now: authObservedAt,
+      })
       return {
         ...p,
         email,
@@ -12288,7 +12535,10 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         planLabel: allowance.label,
         accountType: allowance.accountType,
         planName: allowance.planName,
-        loggedIn: presence === "absent" || loggedOut ? false : (auth?.loggedIn ?? false),
+        // Additive: the one login state (profileLoginState.ts). `loggedIn` is
+        // its legacy boolean, null when nothing is known either way.
+        loginState,
+        loggedIn: legacyLoggedIn(loginState, auth?.loggedIn),
         lastCheckedAt: cacheInfo.lastCheckedAt || null,
         lastSuccessAt: cacheInfo.lastSuccessAt || null,
         // Additive: which reading the three fields above came from. A failed
@@ -12298,7 +12548,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         // with nothing to fall back on or a first check is still running past
         // the caller's wait — is a different fact from "cached" and must not
         // render as the same blank, nor as a live "not logged in".
-        authProvenance: !auth ? "never" : cacheInfo.isFailure ? "cached" : "live",
+        authProvenance: !auth ? "never" : authCheckUncertain(cacheInfo) ? "cached" : "live",
         // Additive: the login's lifetime. `refreshTokenExpiresAt` and the two
         // renewal fields mean what they mean in /health; past the deadline the
         // account keeps working until `accessTokenExpiresAt`. The rest is the
@@ -12547,7 +12797,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       const checkSupervisor = !excluded && (!releaseRequired || getSetting("allowForcingForbiddenProfile") === true)
       const blocker: { readonly refusal: ActivationRefusal; readonly respond: (refusal: ActivationRefusal) => Response } | null =
         !checkSupervisor ? null
-          : canonicalRoutingExcludedProfileIds(effectiveProfiles, managedRoutingExcludedProfileIds()).includes(requested)
+          : canonicalRoutingExcludedProfileIds(effectiveProfiles, managedRoutingExcludedProfileIdsFor(cybersecPreservationDefault())).includes(requested)
             ? { refusal: activationRefusal("managed_excluded", requested, { forced }), respond: refusal => profileExcludedResponse(requested, { refusal }) }
             : routingHeldProfileIdsFor(effectiveProfiles).includes(requested)
               ? { refusal: activationRefusal("held", requested, { forced }), respond: refusal => profileHeldResponse(requested, { refusal }) }
@@ -12584,11 +12834,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const beforeAuth = checkActivation()
     if ("response" in beforeAuth) return beforeAuth.response
     const target = resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, requested)
-    const auth = await reconcileClaudeProfileAuth(await getInstanceAuthStatus(target.id, target.env), target)
+    const activationAuthKey = target.id !== "default" ? target.id : undefined
+    const { state: activationLoginState } = await reconcileClaudeProfileAuth(
+      await getInstanceAuthStatus(activationAuthKey, target.env),
+      target,
+      { check: getAuthCacheInfo(activationAuthKey), egressUnreachable: claudeReachability.snapshot().state === "unreachable" },
+    )
     const decision = checkActivation()
     if ("response" in decision) return decision.response
     const { forced, forcePast } = decision
-    if (auth?.loggedIn === false) {
+    if (activationLoginState === "needs_login") {
       const error = `Profile "${target.id}" needs a login before it can be activated`
       return c.json({ error, code: "needs_login", refusal: activationRefusal("needs_login", target.id, { detail: error, forced }) }, 409)
     }
@@ -12707,8 +12962,15 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     const stored = store ? await readStoredCredentialSnapshot(store) : undefined
     const presence = stored?.presence ?? "unknown"
     const lifecycle = store && stored ? observeCredentialInBackground(store.refreshKey, stored) : undefined
-    const loggedOut = authLifecycleLoggedOut(lifecycle, stored?.accessTokenExpiresAt, Date.now())
-    const state = profileLoginState({ loggedIn: auth?.loggedIn, presence, loggedOut })
+    const check = getAuthCacheInfo(authKey)
+    const state = profileLoginState({
+      loggedIn: auth?.loggedIn,
+      presence,
+      loggedOut: storedLoginLoggedOut(lifecycle, stored, Date.now()),
+      checkFailed: authCheckUncertain(check) || !auth,
+      checkUnreachable: check.providerUnreachable,
+      egressUnreachable: claudeReachability.snapshot().state === "unreachable",
+    })
     let email = auth?.email ?? null
     let changed = false
     if (state === "authenticated" && account.type === "claude-max") {
@@ -12720,9 +12982,9 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
     claudeLog("profile.login_rechecked", { profile: target.id, state, accountChanged: changed })
     return {
-      needsLogin: state === "needs_login",
+      state,
       accountChanged: changed,
-      part: claudeLoginPart({ state, checkFailed: getAuthCacheInfo(authKey).isFailure, everAnswered: auth !== null, presence, email, accountChanged: changed }),
+      part: claudeLoginPart({ state, checkFailed: authCheckUncertain(check), everAnswered: auth !== null, presence, email, accountChanged: changed }),
     }
   }
 
@@ -12764,6 +13026,79 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (!claim.ok) return usageRefreshTooSoon(requested, claim.retryAfterMs)
     const read = await readClaudeUsageNow(target)
     return c.json({ profile: requested, refreshed: read.refreshed, note: read.note, usage: read.usage })
+  })
+  // Redeem a ChatGPT seat's soonest-expiring banked reset now
+  // (chatgpt/resetRedeem.ts). Same-origin only, like every other spend.
+  app.post("/profiles/:id/chatgpt-resets/redeem", async (c) => {
+    if (!isSameOriginRequest(c.req.raw)) {
+      return c.json({ code: "forbidden_origin", error: "Cross-origin reset redemptions are not allowed" }, 403)
+    }
+    const requested = c.req.param("id")
+    const profile = chatGptProfiles?.resolve(requested)
+    if (!profile) return c.json({ code: "profile_not_found", error: `No ChatGPT seat "${requested}"` }, 404)
+    if (!chatGptResetRedeemer) {
+      return c.json({ code: "not_owned", error: "Only the instance that owns the seat's ChatGPT login redeems its resets" }, 409)
+    }
+    let result: ResetRedeemResult
+    try {
+      result = await chatGptResetRedeemer.redeem(profile.seat, "manual")
+    } catch (error) {
+      plog(`[PROXY] ChatGPT reset redemption on ${profile.id} failed: ${error instanceof Error ? error.message : String(error)}`)
+      return c.json({ code: "redeem_failed", error: "Meridian could not record the redemption; check the seat's resets before trying again", indeterminate: true }, 500)
+    }
+    return chatGptRedeemResponse(c, profile.id, profile.seat, result)
+  })
+  async function chatGptRedeemResponse(c: Context, profileId: string, seat: string, result: ResetRedeemResult): Promise<Response> {
+    switch (result.kind) {
+      case "redeemed": {
+        await afterChatGptReset(profileId, seat)
+        const usage = chatGptProfiles?.quotaEntries().find(e => e.id === profileId) ?? null
+        return c.json({ profile: profileId, result: "redeemed", creditKey: result.creditKey, expiresAt: result.expiresAt, windowsReset: result.windowsReset, redeemedAt: result.redeemedAt, remaining: result.remaining, usage })
+      }
+      case "failed":
+        if (result.indeterminate) {
+          forgetCodexUsage(seat)
+          await refreshChatGptUsage(true)
+        }
+        return c.json({ profile: profileId, code: "redeem_failed", error: result.error, creditKey: result.creditKey, expiresAt: result.expiresAt, indeterminate: result.indeterminate }, 502)
+      case "superseded":
+        return c.json({ profile: profileId, code: "superseded", error: result.reason }, 409)
+      case "no_credit":
+        return c.json({ profile: profileId, code: "no_reset", error: result.available > 0 ? "Every banked reset of this seat was already tried; check its figures" : "This seat has no banked reset to redeem" }, 404)
+      case "unavailable":
+        return c.json({ profile: profileId, code: "unavailable", error: result.error, indeterminate: false }, 503)
+      case "in_progress":
+        return c.json({ profile: profileId, code: "redeem_in_progress", error: "A redemption on this seat is still running" }, 409)
+      case "not_owned":
+        return c.json({ profile: profileId, code: "not_owned", error: "This instance does not hold the seats' ChatGPT login right now" }, 409)
+    }
+  }
+  // What auto-redeem plans for each owned seat's banked resets, and the
+  // operator's say on one (chatgpt/resetPolicy.ts). Read-only on any other instance.
+  app.get("/profiles/chatgpt-resets/plan", (c) => {
+    if (!chatGptResetScheduler) return c.json({ code: "not_owned", error: "Only the instance that owns the seats' ChatGPT login plans their resets" }, 409)
+    const settings = resetAutoRedeemSettings(getChatGptFeatures())
+    const seats = chatGptResetScheduler.plans().map(plan => ({ profile: chatGptProfiles?.profileIdFor(plan.seat) ?? plan.seat, ...plan }))
+    return c.json({ settings, seats, asOf: Date.now() })
+  })
+  app.put("/profiles/chatgpt-resets/decisions", async (c) => {
+    if (!isSameOriginRequest(c.req.raw)) {
+      return c.json({ code: "forbidden_origin", error: "Cross-origin reset decisions are not allowed" }, 403)
+    }
+    if (!chatGptResetScheduler || !chatGptResetRedeemer) return c.json({ code: "not_owned", error: "Only the instance that owns the seats' ChatGPT login takes reset decisions" }, 409)
+    const body = await c.req.json().catch(() => null) as { creditKey?: unknown; decision?: unknown } | null
+    const decision = body?.decision === "approve" || body?.decision === "prevent" ? body.decision : null
+    const creditKey = typeof body?.creditKey === "string" && /^[0-9a-f]{16}$/.test(body.creditKey) ? body.creditKey : null
+    if (!decision || !creditKey) return c.json({ code: "invalid_request", error: 'Expected {creditKey, decision: "approve" | "prevent"}' }, 400)
+    const credit = (chatGptUsage?.entries ?? []).flatMap(entry => (entry.resetCredits?.credits ?? [])
+      .flatMap(listed => listed.id && resetCreditKey(entry.id, listed.id) === creditKey
+        ? [{ seat: entry.id, expiresAt: listed.expiresAt, renewsAt: codexBindingWindow(entry.windows)?.resetsAt ?? null }] : []))[0]
+    if (!credit) return c.json({ code: "reset_not_found", error: "No banked reset of an owned seat has that key" }, 404)
+    // "Don't redeem" holds the whole seat until its binding window renews, so
+    // the plan does not move on to the seat's next reset (resetRedeem.ts).
+    const holdUntil = decision === "prevent" ? credit.renewsAt ?? credit.expiresAt : null
+    chatGptResetRedeemer.decide(creditKey, decision, credit.expiresAt, holdUntil !== null && holdUntil > Date.now() ? { seat: credit.seat, until: holdUntil } : undefined)
+    return c.json({ creditKey, decision, profile: chatGptProfiles?.profileIdFor(credit.seat) ?? credit.seat, expiresAt: credit.expiresAt, heldUntil: holdUntil })
   })
   function usageRefreshTooSoon(profile: string, retryAfterMs: number): Response {
     const seconds = Math.max(1, Math.ceil(retryAfterMs / 1000))
@@ -13226,18 +13561,19 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (target instanceof Response) return target
     const subscription = target.account.type === "claude-max"
     let login: RefreshPart
-    let needsLogin = false
+    let loginState = undefined as ProfileLoginState | undefined
     let accountMoved = false
     if (target.account.type === "api") {
       login = { state: "unavailable", note: "This profile uses an API key; there is no login to re-read." }
     } else {
       login = await gated(`login:${target.id}`, "The login", async () => {
         const rechecked = await recheckClaudeLogin(target)
-        needsLogin = rechecked.needsLogin
+        loginState = rechecked.state
         accountMoved = rechecked.accountChanged
         return rechecked.part
       })
     }
+    const needsLogin = loginState === "needs_login"
     const [usage, models] = await Promise.all([
       !subscription
         ? Promise.resolve<RefreshPart>({ state: "unavailable", note: "This profile signs in with an API key or a fixed token; Meridian reads usage only for a subscription login." })
@@ -13250,7 +13586,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     ])
     const cvp = subscription ? cvpPart({ lastClaudeAiReadingAt: lastClaudeAiReadingAt(target.id), forgotten: accountMoved }, Date.now()) : undefined
     claudeLog("profile.refreshed", { profile: target.id, login: login.state, usage: usage.state, models: models.state })
-    return c.json({ profile: target.id, parts: { login, usage, models, ...(cvp ? { cvp } : {}) } })
+    return c.json({ profile: target.id, ...(loginState ? { loginState } : {}), parts: { login, usage, models, ...(cvp ? { cvp } : {}) } })
   })
 
   // A Claude profile is removed the way `meridian profile remove` removes it
@@ -13815,6 +14151,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     }
     const requestedProfile = c.req.header("x-meridian-profile")
     if (requestedProfile) internalHeaders["x-meridian-profile"] = requestedProfile
+    const cacheTtlHeader = c.req.header(CACHE_TTL_HEADER)
+    if (cacheTtlHeader) internalHeaders[CACHE_TTL_HEADER] = cacheTtlHeader
     const xApiKey = c.req.header("x-api-key")
     if (xApiKey) internalHeaders["x-api-key"] = xApiKey
     const authz = c.req.header("authorization")
@@ -13936,7 +14274,16 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // the codex adapter is selected (forces passthrough; preset OFF).
   // See src/proxy/openaiResponses.ts for the translation logic.
   const handleResponsesClaude = (c: Context) => withTranslatedAdmission(c, "openai", async (owner, token) => {
-    const rawBody = await c.req.json() as ResponsesRequest
+    let rawBody: ResponsesRequest
+    try {
+      rawBody = await c.req.json<ResponsesRequest>()
+    } catch (error) {
+      if (owner.abortLink.controller.signal.aborted || (error instanceof Error && error.name === "AbortError")) {
+        return cancelledResponse("openai")
+      }
+      if (!(error instanceof SyntaxError)) throw error
+      return c.json(errorEnvelope("openai", "invalid_request_error", "Request body must be valid JSON"), 400)
+    }
     const refused = admissionRefusal(owner, "openai")
     if (refused) return refused
     const anthropicBody = translateResponsesToAnthropic(rawBody)
@@ -13978,6 +14325,8 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     if (authz) internalHeaders["authorization"] = authz
     const xProfile = c.req.header("x-meridian-profile")
     if (xProfile) internalHeaders["x-meridian-profile"] = xProfile
+    const cacheTtlHeader = c.req.header(CACHE_TTL_HEADER)
+    if (cacheTtlHeader) internalHeaders[CACHE_TTL_HEADER] = cacheTtlHeader
 
     internalHeaders["x-meridian-internal-hop"] = internalHopToken
     internalHeaders[admissionTokenHeader] = token
@@ -14088,11 +14437,11 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
   // `cyber_verification` and the `cvp_profiles` that hold it.
   app.get("/v1/models", async (c) => {
     const requirements = parseRoutingRequirements(c.req.header(ROUTING_REQUIRE_HEADER))
-    if (requirements.unknown.length > 0) {
-      return c.json({
-        type: "error",
-        error: { type: "invalid_request_error", message: `${ROUTING_REQUIRE_HEADER}: unknown requirement ${requirements.unknown.join(", ")}` },
-      }, 400)
+    // The plain unpinned list never depends on exclusions, so the
+    // preservation header changes nothing here but is refused when malformed.
+    const invalid = requirements.error ?? resolveCybersecPreservation(c.req.header(CYBERSEC_PRESERVATION_HEADER), cybersecPreservationDefault()).error
+    if (invalid !== null) {
+      return c.json({ type: "error", error: { type: "invalid_request_error", message: invalid } }, 400)
     }
     const pin = c.req.header("x-meridian-profile")?.trim() || undefined
     const claudePin = pin !== undefined && !chatGptProfiles?.resolve(pin) ? pin : undefined
@@ -14121,10 +14470,30 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
       return { source: accountModels ? "account" : "static", data }
     }
     if (claudePin !== undefined) {
+      if (requirements.restricted && holdsCvpAccess(profile.id)) return c.json({ object: "list", data: [] })
       const { source, data } = await accountModelList(profile)
       c.header("x-meridian-models-source", source)
       const annotated = withCyberVerification(data, profile.id)
       return c.json({ object: "list", data: requirements.cvp ? annotated.filter(model => model.cyber_verification?.type === "active") : annotated })
+    }
+    if (requirements.restricted) {
+      const effective = getEffectiveProfiles(finalConfig.profiles)
+      const unavailable = new Set(routingUnavailableProfileIdsFor(effective))
+      const candidates = resolvePriorityOrder(effective.map(p => p.id), priorityProfileOrderSetting()).order
+        .filter(id => !unavailable.has(id) && !holdsCvpAccess(id))
+      const lists = await Promise.all(candidates.map(async id => ({
+        id,
+        data: (await accountModelList(resolveProfile(finalConfig.profiles, finalConfig.defaultProfile, id))).data,
+      })))
+      const listed = new Map<string, AccountModel & { restricted_profiles: string[] }>()
+      for (const { id, data } of lists) {
+        for (const model of data) {
+          const existing = listed.get(model.id)
+          if (existing) existing.restricted_profiles.push(id)
+          else listed.set(model.id, { ...model, restricted_profiles: [id] })
+        }
+      }
+      return c.json({ object: "list", data: [...listed.values()] })
     }
     if (requirements.cvp) {
       const effective = getEffectiveProfiles(finalConfig.profiles)
@@ -14196,18 +14565,35 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
     return quotaResetResponse(c, body, attempt, cleared => clearResetProfileHealth(body.profile, cleared))
   })
 
-  // A ChatGPT seat's reset credit (chatgpt/resetCredits.ts), spent only with a
-  // sign-in this Meridian owns. The ledger is keyed by the seat's profile id,
-  // so a renamed seat's former id cannot run a second redemption beside it.
+  // A ChatGPT seat's banked reset (chatgpt/bankedResets.ts), spent only with a
+  // sign-in this Meridian owns, by the redeemer the seat's card and auto-redeem
+  // use. The route's ledger is keyed by the seat's profile id, so a renamed
+  // seat's former id cannot run a second redemption beside it.
   async function redeemSeatReset(c: Context, body: QuotaResetRequest, seat: ChatGptProfile): Promise<Response> {
-    if (!chatGptResets || chatGptSource?.mode !== "owned") {
+    const redeemer = chatGptResetRedeemer
+    if (!redeemer || !chatGptSource) {
       return c.json({ code: "not_owned", error: "This Meridian does not own this ChatGPT seat's sign-in, so it does not redeem its resets" }, 400)
     }
-    const attempt = await chatGptResets.redeemOnce({ ...body, profile: seat.id }, seat.seat)
-    return quotaResetResponse(c, body, attempt, cleared => {
-      chatGptBackend?.resetCleared(seat.seat)
-      clearResetProfileHealth(seat.id, cleared)
+    const source = chatGptSource
+    const attempt = await chatGptQuotaResets.redeemOnce({ ...body, profile: seat.id }, async (): Promise<ChatGptResetResult> => {
+      const plan = planSeatReset(body.grantId, currentCodexUsageEvidence(source.usagePool()).get(seat.seat))
+      if (!plan.send) return plan.result
+      let result: ResetRedeemResult
+      try {
+        result = await redeemer.redeem(seat.seat, "manual", { creditKey: plan.creditKey })
+      } catch (error) {
+        plog(`[PROXY] ChatGPT reset redemption on ${seat.id} failed: ${error instanceof Error ? error.message : String(error)}`)
+        return seatResetThrew()
+      }
+      if (result.kind === "redeemed") {
+        await afterChatGptReset(seat.id, seat.seat)
+      } else if (result.kind === "failed" && result.indeterminate) {
+        forgetCodexUsage(seat.seat)
+        await refreshChatGptUsage(true)
+      }
+      return seatResetResult(result, plan)
     })
+    return quotaResetResponse(c, body, attempt, cleared => clearResetProfileHealth(seat.id, cleared))
   }
 
   /** The reset route's answer to an attempt; `onReset` clears local state for a fresh confirmed reset only. */
@@ -14742,6 +15128,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         chatGptUsageAt = 0
         return true
       },
+      ...(chatGptResetScheduler ? { resetTick: () => chatGptResetScheduler.tick() } : {}),
       settle: async () => {
         await Promise.allSettled([chatGptLoginClosed, chatGptSource.settle?.()])
       },
@@ -14956,6 +15343,16 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
   // activation env is cleared after consumption so spawned SDK subprocesses
   // don't inherit it.
   const fd = socketActivationFd()
+  const stopMacosCredentialAccessLog = usesMacosCredentialStore()
+    ? onMacosCredentialAccessFailure(({ key, operation, reason }) => {
+      const ids = profileIdsForCredentialKey(finalConfig, key, "macos-access")
+      if (ids.length === 0) return
+      const who = ids.map(id => JSON.stringify(id)).join(", ")
+      const message = `Profile ${who}: macOS Keychain credential ${operation} failed (${reason})`
+      plog(`[PROXY] ${message}`)
+      diagnosticLog.log({ level: "warn", category: "auth", message })
+    })
+    : undefined
   let server: Server
   try {
     if (fd !== undefined) {
@@ -14980,6 +15377,7 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
     ) as Server
     }
   } catch (error) {
+    stopMacosCredentialAccessLog?.()
     if (sessionGcInterval) clearInterval(sessionGcInterval)
     await closeBackend?.()
     throw error
@@ -15001,11 +15399,11 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
     }
   })
 
-  // Background OAuth token refresh: keeps the refresh chain warm even when
-  // the proxy sits idle. Without it, an unused refresh token can be
-  // invalidated server-side after sitting unused for an extended period.
-  // Idempotent — re-calling start() on a hot-reload is a no-op.
-  startBackgroundRefresh()
+  // On macOS the profile sweep below already renews every reachable store.
+  // The process-wide timer would separately probe the bare Keychain item.
+  const credentialsReadOnly = isCredentialsReadOnly()
+  const useDefaultRefreshScheduler = !credentialsReadOnly && !usesMacosCredentialStore()
+  if (useDefaultRefreshScheduler) startBackgroundRefresh()
 
   // Logins, logouts and new logins found on disk, in the log and in the
   // persisted diagnostics, so a logout can be read against the deadline it fell
@@ -15019,10 +15417,8 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
     claudeLog("auth.lifecycle", { profiles: ids, ...transition.event })
   })
 
-  // Profile-scoped OAuth token refresh: the default scheduler above only
-  // watches the default Claude credential store. Multi-profile credentials
-  // live under each profile's CLAUDE_CONFIG_DIR, so poll the discovered
-  // profile list and refresh any browser-login profile that is near expiry.
+  // Profile-scoped OAuth token refresh: poll the current profiles, including
+  // the implicit default when there are none, and renew tokens near expiry.
   //
   // Both timers below are skipped under MERIDIAN_CREDENTIALS_READONLY. The
   // refresh one obviously so. The keepalive is less obvious but no less
@@ -15030,9 +15426,7 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
   // CLI against the profile's CLAUDE_CONFIG_DIR and so is the CLI's own
   // opportunity to rotate and rewrite the credential file — a write this
   // process cannot intercept, because it happens in a subprocess. Not arming
-  // the timer is the only way to prevent it. (startBackgroundRefresh above
-  // self-gates; see its own guard.)
-  const credentialsReadOnly = isCredentialsReadOnly()
+  // the timer is the only way to prevent it.
 
   const PROFILE_TOKEN_REFRESH_MS = 45_000
   let profileTokenRefreshInterval: ReturnType<typeof setInterval> | undefined
@@ -15049,6 +15443,11 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
   // out. This renews each one ahead of expiry instead (chatgpt/owned.ts).
   const chatGptRenewal = !credentialsReadOnly && chatGpt?.mode === "owned"
     ? startRenewalSchedule(() => chatGpt.renewDue())
+    : undefined
+  // Plans each seat's banked resets every minute and redeems the due ones
+  // when auto-redeem is on (chatgpt/resetScheduler.ts).
+  const chatGptResets = !credentialsReadOnly && chatGpt?.resetTick
+    ? startResetSchedule(() => chatGpt.resetTick!(), message => console.error(message))
     : undefined
 
   // Background auth keepalive: periodically refresh auth status for all
@@ -15084,10 +15483,12 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
         // Refuse new work before potentially waiting for a deletion child.
         beginDrain?.()
         const chatGptRenewalStopped = chatGptRenewal?.stop()
+        const chatGptResetsStopped = chatGptResets?.stop()
         stopFollowPolling()
         stopFollowUsagePolling()
-        stopBackgroundRefresh()
+        if (useDefaultRefreshScheduler) stopBackgroundRefresh()
         stopAuthLifecycleLog()
+        stopMacosCredentialAccessLog?.()
         stopUpdateCheck()
 
         let httpCloseError: unknown
@@ -15128,6 +15529,8 @@ export async function startProxyServer(config: Partial<ProxyConfig> = {}): Promi
             chatGpt: async () => {
               // Not before a renewal still out has recorded its seat's new refresh token.
               await chatGptRenewalStopped
+              // Nor before a redemption under way has recorded how it ended.
+              await chatGptResetsStopped
               await chatGpt?.settle()
               chatGpt?.release()
             },

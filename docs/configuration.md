@@ -41,7 +41,7 @@ Environment variables, endpoints, authentication, SDK feature toggles, passthrou
 | `MERIDIAN_ROUTING` | — | `active` | Session-to-profile routing: `active` (all traffic to the active profile), `sticky` ([sticky session routing](profiles.md#sticky-session-routing)), or `priority` ([priority failover](profiles.md#priority-failover-routing)) |
 | `MERIDIAN_PROFILE_ORDER` | — | *(config order)* | Priority-mode pool order, comma-separated, highest priority first (e.g. `work,personal`). Also editable at `/settings`. |
 | `MERIDIAN_PRIORITY_FAILBACK` | — | `new-conversation` | Priority failback policy: `new-conversation` (current behavior) or `next-user-turn`. Environment value overrides `priorityFailback` in the settings JSON. Applies only to priority routing and the turn metadata signed by the OpenCode plugin and the Pi extension; other adapters retain `new-conversation` behavior. |
-| `MERIDIAN_CLAUDE_EXTRA_USAGE` | — | `reserve` | Pool routing: when an account drawing paid Extra Usage may take work. `reserve` only once no account has plan allowance left, `never` not at all (`429` instead), `immediately` in normal order. Overrides `claudeExtraUsage` in the settings JSON. See [priority failover](profiles.md#priority-failover-routing). |
+| `MERIDIAN_CLAUDE_EXTRA_USAGE` | — | `reserve` | Pool routing: when an account drawing paid Extra Usage may take work. `reserve` only once no account has plan allowance left, `never` stop routing to it once it is seen drawing Extra Usage (`429` when no other account can take the work; not a spend cap, since the first paid turn and retain-only work still run there), `immediately` in normal order. Overrides `claudeExtraUsage` in the settings JSON. See [priority failover](profiles.md#priority-failover-routing). |
 | `MERIDIAN_FOLLOW_ACTIVE` | `CLAUDE_PROXY_FOLLOW_ACTIVE` | unset | Base URL of another Meridian instance to take the active profile from, e.g. `http://127.0.0.1:3456`. For a development instance running beside a primary one — see [Following another instance's active profile](#following-another-instances-active-profile). |
 | `MERIDIAN_PASSTHROUGH_EARLY_STOP` | — | `1` | Set to `0` to disable [digest-turn elimination](#how-tool-calling-works-in-passthrough) and restore the old end-of-turn behavior |
 | `MERIDIAN_PASSTHROUGH_MAX_TURNS` | `CLAUDE_PROXY_PASSTHROUGH_MAX_TURNS` | *(unset — capped at 1)* | Pin the passthrough SDK turn budget. An explicit positive value wins over the one-turn cap. With early stop enabled, a budget above one still stops after a batch forwarded to the client (see [digest-turn elimination](#how-tool-calling-works-in-passthrough)), so the pin adds headroom before the tool boundary; structured-output requests retain the normal SDK completion loop. Unset it unless you still need it. |
@@ -395,6 +395,9 @@ adapter lets the subprocess run the built-in WebFetch at all.
 | `GET /v1/usage/quota` | Usage windows for the active profile (JSON) |
 | `GET /v1/usage/quota/all` | Usage windows, Claude banked-reset grants and ChatGPT seat reset credits with expiration dates for every profile (JSON) |
 | `POST /v1/usage/quota/reset` | Explicitly redeem a Claude banked reset or an owned ChatGPT seat's reset credit with `profile`, `grantId` and caller-owned `requestId`; [request and outcome contract](../MONITORING.md#redeeming-a-banked-reset) |
+| `GET /profiles/chatgpt-resets/plan` | What auto-redeem plans for each owned seat's banked resets; [contract](../MONITORING.md#auto-redeeming-chatgpt-banked-resets) |
+| `PUT /profiles/chatgpt-resets/decisions` | Approve or prevent one planned reset by `creditKey` |
+| `POST /profiles/:id/chatgpt-resets/redeem` | Redeem an owned ChatGPT seat's soonest-expiring banked reset; [contract](../MONITORING.md#redeeming-a-chatgpt-seats-banked-reset) |
 | `GET /settings` | Routing, SDK feature toggles, model pricing, telemetry storage, update-check, site-header and page layout UI |
 | `GET/PUT /settings/api/updates` | Read or set `checkForUpdates` (JSON `{"checkForUpdates": true}`); takes effect on the running proxy. Also reports each loaded plugin's installed and latest version in `plugins`; turning it on also sends loaded plugins' npm package names to the registry |
 | `GET/PUT /settings/api/header` | Read or set `showHostname` (JSON `{"showHostname": true}`): name the machine beside the header's status; takes effect on the running proxy |
@@ -1280,6 +1283,20 @@ extension) is not checked after a stop yet. Its next message resumes the
 session as it always has, so a client that kept the partial output (OpenCode)
 is answered without it.
 
+### Prompt-cache lifetime per request
+
+A batch client that can reuse its prompt cache within five minutes can opt
+into the cheaper five-minute write tier on a Claude subscription. Send
+`x-meridian-cache-ttl: 5m` with a Claude request to `/v1/messages`,
+`/v1/chat/completions`, or `/v1/responses`. Claude Code clients can set
+`ANTHROPIC_CUSTOM_HEADERS="x-meridian-cache-ttl: 5m"`.
+
+Meridian sets `FORCE_PROMPT_CACHING_5M=1` on that request's Claude Code
+subprocess. The value is case-insensitive and surrounding whitespace is
+ignored. Omit the header or leave it blank to keep the CLI default. Other
+values receive `400 invalid_request_error`. Existing cache entries keep
+their original lifetime.
+
 ### Prompt-cache keepalive
 
 Off by default. When a session sits idle long enough for its prompt cache to
@@ -1662,8 +1679,13 @@ its credentials.
 
 **Settings → ChatGPT** holds the gateway's own options: forwarding reasoning
 summaries, a per-request cost cap, a fallback model, when a seat with its plan
-spent may serve on purchased Codex credits (`never` by default), and where
-free-plan seats rank.
+spent may serve on purchased Codex credits (`never` by default), where
+free-plan seats rank, and banked reset auto-redeem: `resetAutoRedeem` (off by
+default; Vibeterm turns it on for one instance per fleet) spends a seat's soonest-expiring reset once its weekly usage has
+`resetNearEmptyPoints` (0.5) points left and the week does not renew before
+the reset's deadline, or `resetSafetyMarginHours` (2) before the reset expires;
+`resetAskAheadHours` (6) is how far ahead a supervisor asks. See [auto-redeeming
+banked resets](../MONITORING.md#auto-redeeming-chatgpt-banked-resets).
 
 **Telemetry and health.** Each turn is recorded with `adapter: "chatgpt"`,
 valued at OpenAI list prices for the model that served it. `/health` carries a
