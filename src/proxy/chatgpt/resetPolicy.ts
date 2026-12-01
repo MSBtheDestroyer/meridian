@@ -5,9 +5,12 @@
  * (resetScheduler.ts) feeds it the seat's latest usage reading, the reset
  * ledger and the operator's decisions, and redeems what it says is due.
  *
- * A redeemed reset clears the seat's windows and keeps its renewal date, so a
- * reset is worth most when it is spent as late as possible: just before the
- * seat runs out, or just before the reset expires. Only the binding window
+ * A redeemed reset clears the seat's windows and starts its binding window
+ * again: the seat renews a full window after the redemption, or after its
+ * next request, not on its old date (measured 2026-12-01, chatgpt/SPEC.md).
+ * A reset is spent as late as possible: as the seat runs out, which throws
+ * away none of the window's quota, or just before the reset expires.
+ * Only the binding window
  * counts (codex/windows.ts `codexBindingWindow`); a 5-hour window refills by
  * itself and never triggers. For the seat's soonest-expiring reset that may
  * still be tried (expiry E, binding window renewal R, safety margin M):
@@ -91,11 +94,12 @@ export interface SeatResetInput {
 }
 
 const DECISION: Record<ResetDecision, ResetPlanDecision> = { approve: "approved", prevent: "prevented" }
+const MINIMUM_PROJECTION_SAMPLE_MS = 30 * 60_000
 
 /**
  * When the binding window reaches `threshold` used at the pace it has been
- * used since it started; null when it has not started, nothing is used yet,
- * or it renews first.
+ * used since it started; null before enough time has elapsed, when nothing
+ * is used yet, or when it renews first. An observed threshold is due now.
  */
 function projectedEmpty(window: CodexUsageWindow, threshold: number, now: number): number | null {
   const u = window.utilization
@@ -103,7 +107,7 @@ function projectedEmpty(window: CodexUsageWindow, threshold: number, now: number
   if (u >= threshold) return now
   const started = window.resetsAt - window.limitWindowSeconds * 1000
   const elapsed = now - started
-  if (u <= 0 || elapsed <= 0) return null
+  if (u <= 0 || elapsed < MINIMUM_PROJECTION_SAMPLE_MS) return null
   const at = now + (threshold - u) / (u / elapsed)
   return at < window.resetsAt ? at : null
 }
@@ -175,5 +179,5 @@ export function planSeatReset(input: SeatResetInput): SeatResetPlan {
   if (empty !== null && empty < deadlineAt) {
     return plan("usage", empty, `At its pace the ${window.type} window runs out around ${when(empty)}, before the reset's deadline.`)
   }
-  return plan("deadline", deadlineAt, `The ${window.type} window should not run out before the reset's deadline.`)
+  return plan("deadline", deadlineAt, `No earlier usage trigger is projected for the ${window.type} window, so the reset waits for its deadline.`)
 }

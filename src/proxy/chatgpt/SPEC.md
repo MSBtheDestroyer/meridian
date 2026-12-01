@@ -34,6 +34,7 @@ Code: `src/proxy/chatgpt/` (incl. `migrate/`), `src/proxy/codex/`,
   response streams back byte for byte. A GPT model is never answered by Claude
   (`/v1/messages` returns 404 when ChatGPT is configured).
 - **Client attribution stays local.** Turn events retain the optional client and purpose for request telemetry, including retries and Images requests. Codex request headers are assembled separately and never contain a Meridian header.
+- **Dispatch failure telemetry separates cancellation, transport, and normalization.** A fetch rejection is `cancelled` when the inbound signal is aborted, otherwise `upstream_unreachable`. A throw while labeling an already-received Responses stream is `response_normalization_failed`. These paths keep the generic 502, record no seat refusal or additional completed attempt, and leave existing model fallback unchanged. See [monitoring](../../../MONITORING.md#chatgpt-dispatch-errors) for the journal fields.
 - **Exactly one program refreshes a seat.** ChatGPT refresh tokens are
   single-use: exchanging one invalidates every other copy and breaks the account
   (`refresh_token_reused`). Hence:
@@ -82,6 +83,7 @@ Code: `src/proxy/chatgpt/` (incl. `migrate/`), `src/proxy/codex/`,
   as the seat's card, as a person's redemption. It sends nothing unless the
   seat's latest usage reading confirmed its account and user and states a
   credit applies now (else `not_limited`).
+- An explicit device or browser-redirect sign-in claims the current instance's [restart fence](../../../docs/configuration.md#fencing-sign-ins-before-a-restart) before the first provider request or listener operation. Waiting uses the existing 15-minute device and 10-minute redirect TTLs. An exchange already admitted stays counted through persistence; a fenced start never contacts the provider or binds a listener.
 - **Banked resets are spent only by the owner, once each.** Only `owned` mode
   holding the writer lease redeems (`resetRedeem.ts`); the consume lives in
   `chatgpt/resetCredits.ts` because `codex/` only ever reads. A credit is
@@ -92,6 +94,7 @@ Code: `src/proxy/chatgpt/` (incl. `migrate/`), `src/proxy/codex/`,
   twice. After a confirmed redemption, by any route, the seat's cached usage is
   dropped, its quota bench and its last response's windows are lifted, and its
   usage is read again once any read already running has finished.
+  - **A redemption starts the binding window again; it does not keep the renewal date.** The seat renews a full window after the redemption, or after its next request. Desktop's reset ledger, joined with its plan on 2026-12-01, shows it: two seats renew exactly 7 days and 2 seconds after their redemptions, and no seat renews sooner than 7 days after its last one. A reset spent as the window runs out throws away none of the window's quota; one spent earlier gives back only what was used, while the renewal moves out by up to a full window.
 - **Auto-redeem spends a reset as late as it can** (`resetPolicy.ts`, pure;
   `resetScheduler.ts`, a one-minute tick started by `startProxyServer` on an
   owned instance). Only the binding window triggers, a seat that renews before
@@ -103,9 +106,8 @@ Code: `src/proxy/chatgpt/` (incl. `migrate/`), `src/proxy/codex/`,
   `superseded`, when another instance already reset it; credits are picked
   soonest expiry first, ties by id, so a race spends one credit under one
   idempotency key. A "don't redeem" decision holds its seat until the binding
-  window renews. The
-  plan is computed while auto-redeem is off, so a supervisor can ask ahead of
-  it; Meridian never asks anyone itself.
+  window renews. The plan is computed while auto-redeem is off, so a supervisor can ask ahead of it; Meridian never asks anyone itself.
+  - **Usage forecasts need 30 minutes of elapsed window time.** Before then, the plan falls back to the deadline unless observed usage is already at or above the threshold and eligible for usage redemption. The fixed minimum keeps the first few minutes from driving a forecast without making fast burns wait hours or days for a fraction of the weekly or monthly window to pass. `askAheadHours` controls when the supervisor asks, not when the estimate becomes available. Both due triggers retain their existing rules.
 - Seats are profiles with `type: "chatgpt"` and their own active pointer; they
   never live in Claude's profile config. All additions are absent unless
   ChatGPT is enabled, and existing fields keep their meaning
@@ -126,3 +128,4 @@ User-facing behavior: `docs/configuration.md` → *ChatGPT subscriptions*,
 - Cost figures use OpenAI list prices; Fast-mode requests are underestimated.
 - With `MERIDIAN_CREDENTIALS_READONLY=1`, owned seats are not renewed ahead of
   expiry by this instance.
+- The reset deadline trigger redeems whatever the usage. Because a redemption starts the binding window again, a seat with much of its window left and a near renewal gets back only what it had used, while its renewal moves out by up to a full window.

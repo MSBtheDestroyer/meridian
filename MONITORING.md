@@ -176,10 +176,7 @@ Single-flight, replay and `request_id_conflict` behave exactly as for Claude.
 
 ### Redeeming a ChatGPT seat's banked reset
 
-`POST /profiles/:id/chatgpt-resets/redeem` spends one of a ChatGPT seat's
-banked rate-limit resets: the one that expires soonest. `:id` is the seat's
-profile id, seat id or an alias. There is no body. ChatGPT clears the seat's
-usage windows and keeps its renewal date.
+`POST /profiles/:id/chatgpt-resets/redeem` spends one of a ChatGPT seat's banked rate-limit resets: the one that expires soonest. `:id` is the seat's profile id, seat id or an alias. There is no body. ChatGPT clears the seat's usage windows and starts its binding window again: the seat renews a full window after the redemption, or after its next request, not on its old date.
 
 Only an instance in `owned` mode that holds the writer lease (and is not
 `MERIDIAN_CREDENTIALS_READONLY`) redeems; any other answers HTTP 409
@@ -208,14 +205,7 @@ or the credit list could not be read; nothing was sent).
 
 ### Auto-redeeming ChatGPT banked resets
 
-On an `owned` instance Meridian plans every seat's banked resets once a
-minute and, with the `resetAutoRedeem` ChatGPT setting on, redeems the due
-one by itself. It is off by default: two instances owning the same ChatGPT
-accounts must never both redeem them, so a supervisor (Vibeterm) turns it on
-for exactly one. A redeemed reset keeps the seat's renewal date,
-so it is spent as late as possible. For the seat's soonest-expiring reset that
-may still be tried (expiry E, the binding window's renewal R, margin
-`resetSafetyMarginHours`, 2 by default):
+On an `owned` instance Meridian plans every seat's banked resets once a minute and, with the `resetAutoRedeem` ChatGPT setting on, redeems the due one by itself. It is off by default: two instances owning the same ChatGPT accounts must never both redeem them, so a supervisor (Vibeterm) turns it on for exactly one. A redeemed reset clears the seat's usage and starts its binding window again: the seat renews a full window after the redemption, or after its next request, not on its old date. A reset is spent as late as possible. For the seat's soonest-expiring reset that may still be tried (expiry E, the binding window's renewal R, margin `resetSafetyMarginHours`, 2 by default):
 
 - **usage**: once the binding window (the widest one at least a week wide;
   5-hour windows never count) has at most `resetNearEmptyPoints` (0.5)
@@ -322,6 +312,12 @@ For conversation counts, use distinct `clientSessionId` values. A request withou
 Timeseries covers `start` (inclusive) to `end` (exclusive, default now) in buckets of `bucket` milliseconds (default one hour, at least one minute) aligned to `start`, so passing local midnight yields local-hour buckets. `window` (default 24 hours) can replace `start`. A range over 31 days or 1,000 buckets, or with `start` not before `end`, answers 400 with `{error}`. Every bucket is returned, empty ones included, with `requests`, `errors`, the four token totals, `cacheHitRate`, `p50TotalMs`, `p50TtfbMs`, `costUsd` and `unpricedRequests`; the rates and latencies are `null` where a bucket has nothing to measure, and `costUsd` is `null` when every request in the bucket is unpriced. Buckets count what summary counts, so they sum to its totals for the same range. `truncated: true` means the store no longer holds the whole range (the in-memory ring has evicted older rows, or the range reaches past SQLite retention) or the read hit its 100,000-row bound.
 
 The CLI writes logs to stderr. The supervisor/service may redirect them to `~/.cache/meridian/proxy.err`; this is not a universal CLI log file. Use `docker logs <container>` or `journalctl --user -u meridian` for those deployments.
+
+### ChatGPT dispatch errors
+
+The ChatGPT turn summary and `/telemetry/requests` distinguish `cancelled` (the inbound signal was aborted when fetch rejected), `upstream_unreachable` (fetch rejected without that signal being aborted), and `response_normalization_failed` (Meridian received a response but threw while labeling its stream). These are diagnostic reasons; the backend still returns its generic HTTP 502 and existing fallback rules still apply.
+
+The stderr journal adds `error_stage=fetch` or `error_stage=response_normalization` to the turn summary. Optional `error_name` and `error_code` fields contain only recognized runtime values. For fetch failures, `error_code` can come from the immediate cause when the error itself has no recognized code. These fields are not stored in request telemetry. Error messages, URLs, abort reasons and raw causes are never serialized into the diagnostics.
 
 ## Prompt-Cache Keepalive
 

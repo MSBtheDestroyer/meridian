@@ -39,7 +39,7 @@ Plans change while a login stays valid - an upgrade from Pro to Max, a Team seat
 
 #### From the web UI: re-authenticate a profile without a terminal
 
-A profile whose credentials expired can be logged in again from the Profiles page, with no shell on the Meridian host. Click **Log in from browser** on the profile's card, sign in to that profile's Claude account, and you are done — Claude sends you back to Meridian, which finishes the login and updates the card. There is nothing to copy and paste.
+A profile whose credentials expired can be logged in again from the Profiles page, with no shell on the Meridian host. Click **Log in from browser** on the profile's card, then **Continue to Claude** in the sign-in tab. When the browser can reach the loopback callback, Claude sends you back to Meridian and the card updates without pasting anything.
 
 Browser login requires an explicit `claudeConfigDir` on the profile or an inherited
 `CLAUDE_CONFIG_DIR`, so credentials go to the same location model requests use.
@@ -48,7 +48,7 @@ an unused profile directory. Profiles created by Meridian already have an explic
 directory. While a token exchange is running, status polling continues to report
 the login as waiting; duplicate completions cannot redeem the code again.
 
-**It is an ordinary link, and that is deliberate.** If you are signed into several Claude accounts, the session your main browser offers is often the wrong one for the profile you are re-authenticating. Because the control is a real `<a href>` carrying the authorize URL, the browser's own context menu applies: **Open Link in Incognito Window**, **Open Link in New Private Window**, or **Copy Link Address** to paste into a different browser or browser profile. The login still lands on the profile it was started for — the PKCE verifier and `state` live on the server, keyed by `state`, so the browser that finishes the sign-in does not have to be the one that started it, and the page you started from notices and updates itself. Nothing secret is in the link: the authorize URL is public by design, and the verifier never leaves the server.
+**It is an ordinary link, and that is deliberate.** The browser's context menu can open it in an incognito or private window, or copy it to a different browser or profile. The opaque link returns to the issuing Meridian instance first. Opening or previewing it does not start anything; **Continue to Claude** activates that sign-in and redirects to the provider. The verifier never leaves Meridian. Treat the link as a short-lived sign-in handle: keep it private. If Meridian restarted or the link expired, return to the profile's card and start a new sign-in.
 
 That works whenever the **browser** is on the machine Meridian runs on — including through an SSH port-forward, and including when you reached the UI by some other name such as a LAN or tailnet hostname. What matters is the browser's position, not the URL in its address bar, so the page settles it by measurement: before opening the sign-in tab it asks the browser to reach Meridian on loopback, and takes the redirect flow only if that answers.
 
@@ -62,7 +62,7 @@ A browser on a *different* machine cannot reach it, the check fails in under two
 
 plus the hosted code-display page, `https://platform.claude.com/oauth/code/callback`. The loopback pair is the [RFC 8252 §7.3](https://datatracker.ietf.org/doc/html/rfc8252#section-7.3) convention, where the port is not part of the match — which is why Meridian can use whichever port you reached it on. A redirect URI belonging to *your* hostname cannot be added to Anthropic's registration, so it would be rejected at the authorize step; the paste flow is what remains for that case.
 
-For scripting, the same login is three routes:
+For scripting, use the same login routes and confirmation relay:
 
 ```bash
 # mode is "redirect" when the Host you call with is a loopback address, else "paste".
@@ -72,6 +72,8 @@ For scripting, the same login is three routes:
 # → {"loginId":"…","mode":"redirect","authorizeUrl":"…","pasteAuthorizeUrl":"…","expiresAt":…,"profile":"work"}
 curl -X POST http://127.0.0.1:3456/profiles/login/start \
   -H 'Content-Type: application/json' -d '{"profile":"work"}'
+
+# Open the returned same-instance authorizeUrl in a browser, then confirm.
 
 # → {"status":"waiting"|"completed"|"failed", "profileId":"work", …}
 curl 'http://127.0.0.1:3456/profiles/login/status?loginId=…'
@@ -83,7 +85,7 @@ curl -X POST http://127.0.0.1:3456/profiles/login/complete \
 
 Details worth knowing:
 
-- The PKCE verifier never leaves the server. The browser only ever holds an opaque login id.
+- The confirmation relay requires no API key. Its handle must match an unexpired sign-in minted by the same instance; GET is passive and POST confirms it. A [restart fence](configuration.md#fencing-sign-ins-before-a-restart) stops new activations but does not block already active sign-ins from completing.
 - The loopback check the page runs is that login's own `/profiles/login/status` URL, so a reply proves both that the browser can reach loopback *and* that what answered is the instance holding this login. Anything else listening on the port answers 410 and the paste flow stands.
 - A login is **single-use** and expires **10 minutes** after it starts. `state` must match the login it was started with, exactly as the CLI requires; on the redirect path that `state` is what identifies the login at all.
 - `GET /callback` is deliberately **not** behind `MERIDIAN_API_KEY` — Anthropic's redirect carries no key. It acts only on an unguessable, single-use `state` minted by `/profiles/login/start`, which *is* gated, and answers 410 to anything else.
@@ -95,7 +97,7 @@ Details worth knowing:
 
 A new Claude account can be added from the Profiles page without a shell on the Meridian host. Under **Add a profile**, type a name and click **Add profile**:
 
-1. Meridian validates the name, refuses it if anything is wrong, then mints the PKCE login and opens Claude's sign-in in a new tab.
+1. Meridian validates the name and opens a confirmation in a new tab. Click **Continue to Claude** to start the sign-in.
 2. Sign in to the Claude account this profile should use. Claude shows you a code.
 3. Paste it back — the **bare code** or the **whole callback URL**, exactly as for a re-login.
 
@@ -106,7 +108,7 @@ the requested name: a concurrent creation that loses that name cannot overwrite
 the winner's credentials.
 
 ```bash
-# → {"addId":"…","authorizeUrl":"https://claude.com/cai/oauth/authorize?…","expiresAt":…,"profile":"work"}
+# → {"addId":"…","authorizeUrl":"http://127.0.0.1:3456/sign-in/claude/add/…","expiresAt":…,"profile":"work"}
 curl -X POST http://127.0.0.1:3456/profiles/add/start \
   -H 'Content-Type: application/json' -d '{"profile":"work"}'
 
@@ -192,7 +194,9 @@ false without consulting the host's stored login. Failed credential reads also
 return unavailable expiry facts and preserve the existing authentication
 provenance. A changed or missing current deadline replaces the displayed value.
 
-When the CLI check gives no answer, the Profiles page can still show **Authenticated** on a successful local usage read less than five minutes old for the exact, unexpired access token. On macOS, it can also retain a recently verified CLI sign-in as cached for up to five minutes after the CLI answered, unless the credential has changed or its known access expiry has passed. Neither fallback hides a confirmed logout or an unreachable provider, or runs another check.
+While a CLI recheck is pending, the Profiles page can keep showing a previously verified Claude sign-in as **Authenticated (cached)** for up to 3 minutes 15 seconds from the original check. A completed failure ends this grace; on macOS a generic failure has its own five-minute fallback. A credential change, known access expiry, confirmed logout, or an unreachable provider overrides cached CLI evidence. A refused renewal is still shown during a recheck and does not count as a logout until the access token expires.
+
+When the CLI check gives no answer, a successful local usage read less than five minutes old for the exact, unexpired access token is separate evidence that the sign-in works. These are display rules only: they run no extra check and do not change health checks, routing, or activation.
 
 ### Login history
 
@@ -335,7 +339,7 @@ MERIDIAN_ROUTING=priority MERIDIAN_PROFILE_ORDER=work,personal meridian
 - **Conversations keep their account** while it's healthy — a session never flips accounts just because the pool preference changed (protects per-account prompt caches). A session on an exhausted account fails over and then stays on its new account. A conversation is identified by its session header when the client sends one, and otherwise by a fingerprint of its opening message and project directory — so keyless clients get the same affinity. A conversation with a session header also keeps its account across a Meridian restart: Meridian resumes it on the account that served it last.
 - **Failback policy**: `new-conversation` is the default and current behavior. When the preferred account recovers, new conversations use it while existing conversations stay on their fallback. With `next-user-turn`, Meridian switches an existing OpenCode or Pi conversation only on a fresh HMAC-attested, visible primary human turn, using a full-history fresh backing session on the preferred account. Hidden/title/summary/compaction, fork, subagent, keyless, malformed, replayed, and explicitly pinned requests cannot promote. Tool-loop continuations retain and atomically refresh the current route. If the preferred account refuses before content, the fallback session is retained. After assistant content, structured output, or a tool side effect, Meridian never replays the turn on another account. Pi needs the extension from `meridian setup --client pi`; other adapters retain `new-conversation` behavior.
 - **One-time setup for `next-user-turn`**: rerun `meridian setup` after upgrading. Setup creates `~/.config/meridian/opencode-turn.key` as a 32-byte key with mode `0600` and configures the matching V1 or V2 plugin; `meridian setup --client pi` uses the same key for the Pi extension. Missing or invalid keys fail closed: requests still work, but they cannot promote. If OpenCode or Pi and Meridian run in separate hosts or config homes, set the same 32-byte base64url `MERIDIAN_OPENCODE_ATTESTATION_KEY` in both environments instead of relying on the shared file. Attestations bind the immutable creation time of the client's user message and are accepted only for the short freshness window; an old A-B-A replay keeps A's old time even after a restart and cannot cross B's durable high-water mark.
-- **Exposed turns are replay-fenced durably.** Meridian records an exact attempt claim before SDK work starts and clears it only with terminal route/session finalization or a proven pre-exposure account failure. A crash, cancellation, assistant output, structured output, or tool execution leaves the claim fail-closed. Retrying the same, older, missing, or invalid attestation then returns `503` before any SDK call; only a strictly newer trusted human turn can supersede the uncertain attempt.
+- **Exposed turns are replay-fenced durably.** Meridian records an exact attempt claim before SDK work starts and clears it only with terminal route/session finalization, a proven pre-exposure account failure, or an explicitly identified validation rejection before any SDK call. The Haiku thinking compatibility check releases its claim before returning the validation error, so the client can correct and retry the same human turn. A crash, cancellation, assistant output, structured output, or tool execution leaves the claim fail-closed. Retrying the same, older, missing, or invalid attestation then returns `503` before any SDK call; only a strictly newer trusted human turn can supersede the uncertain attempt.
 - **Exhaustion is tracked in-memory.** A quota refusal uses that account's own reported reset time (conservative 10-minute default when unknown), refined shortly after by an authoritative check against the usage API that can extend — never shorten — the cooldown once that account's five-hour window is confirmed exhausted. A billing refusal has no reset to wait for, so it takes the conservative default unrefined — the account is simply re-probed later, since only a human can fix a subscription. The home page shows `#n in pool` and `exhausted · resets in …` badges per account.
 - **A quota refusal speaks for the whole account.** Profiles signed in to one Claude account share its quota, so a quota refusal on one also cools down every other profile signed in to that account at that moment, and the request moves on to a different account without trying them. Only the account and organization UUIDs read for the token each profile stores now count: a profile re-logged into another account is not affected, and the email and organization name that can raise a duplicate badge never steer routing. A billing refusal still benches only its own profile. A token renewal makes a profile's account record stale until the next read, and records are re-read when a Meridian page polls the profile list. With no page open, a twin whose token renewed is still tried once.
 - **A per-model weekly limit benches only that model.** When Anthropic says an account's weekly allowance for one model ran out (for example `seven_day_fable`), the pool skips that account only for requests of that model until that allowance resets; other models keep using it. Other profiles signed in to that account skip it for that model too. The account's `spent` entry on `/v1/usage/quota/all` then carries `modelFamily` (`"fable"` here); it is `null` whenever the refusal benched the whole account or nothing.

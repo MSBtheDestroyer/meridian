@@ -376,6 +376,7 @@ adapter lets the subprocess run the built-in WebFetch at all.
 | `PUT /upstream-reachability` | Force or clear the upstream reachability state, to test a load balancer; loopback clients only |
 | `GET /inflight` | Client requests in flight per upstream; loopback clients only. See [Restarting when idle](#restarting-when-idle) |
 | `POST /drain`, `DELETE /drain` | Best-effort bounded generation hold for local supervisors; configured API key required. See [Draining for a restart](#draining-for-a-restart) |
+| `POST`, `GET`, `DELETE /drain/sign-ins` | Owner-scoped, local-only sign-in admission fence and aggregate active count. See [Fencing sign-ins before a restart](#fencing-sign-ins-before-a-restart) |
 | `POST /auth/refresh` | Manually refresh the OAuth token |
 | `GET /telemetry` | Performance dashboard |
 | `GET /telemetry/requests` | Recent request metrics (JSON) |
@@ -814,10 +815,7 @@ HTTP requests before requesting a graceful shutdown:
   included.
 - Meridian's own background work (token refresh, usage polling, session
   cleanup) is never counted.
-- Only a loopback peer (`127.0.0.0/8`, `::1`) gets an answer, and not through a
-  proxy: a request with `Forwarded`, `X-Forwarded-For` or `X-Real-IP` gets
-  `403`, as does any other address. No API key is needed. The response holds
-  counts only: no session ids, prompts, profiles or accounts.
+- Only a loopback peer (`127.0.0.0/8`, `::1`) gets an answer. A request with `Forwarded`, `X-Real-IP`, or any header whose name starts with `X-Forwarded-` gets `403`, as does any other peer address. Header names are matched case-insensitively; even an empty value is refused. No API key is needed. The response holds counts only: no session ids, prompts, profiles or accounts.
 
 A request arriving between a probe and the restart is not covered by the
 probe. Use the [graceful shutdown](#graceful-shutdown) drain; this endpoint
@@ -859,10 +857,7 @@ background work can still prevent idle; a supervisor must give up or retry.
   128 retained held reservations, additional requests proceed normally;
   saturation does not increment `admittedAtCap`. This bounds held reservations,
   timers and listeners, not all HTTP payloads or total server memory.
-- POST/DELETE require the actual loopback peer, no Forwarded/X-Forwarded-For/
-  X-Real-IP headers, and no Origin header, including empty or `null`. If
-  `MERIDIAN_API_KEY` is configured, the matching `x-api-key` or Bearer key is
-  also required. GET `/inflight` keeps its existing keyless read-only policy.
+- POST/DELETE require the actual loopback peer, no [forwarding headers](#restarting-when-idle), and no `Origin` header, including empty or `null`. If `MERIDIAN_API_KEY` is configured, the matching `x-api-key` or Bearer key is also required. GET `/inflight` keeps its existing keyless read-only policy.
 - Same-key and declared subtree cancellation reaches live, parsed held
   requests without remembering a cancellation for later requests. Socket
   abort removes its waiter before any SDK/session-store work. A body-only
@@ -896,6 +891,14 @@ A supervisor that gives up calls idempotent `DELETE /drain`. During shutdown,
 held clients receive the existing route-appropriate 503/Retry-After response;
 their client must retry if appropriate. A replacement process has no previous
 hold or accepted connection ownership.
+
+### Fencing sign-ins before a restart
+
+Use the separate sign-in fence before acquiring the short generation hold. `POST /drain/sign-ins` takes exactly `{"fenceId":"<worker-generated UUID>"}` and denies new sign-in activation on that instance for 16 minutes. Retry with the same UUID after an ambiguous response; a live fence with that ID is returned unchanged. Another live owner gets HTTP 409. An older build returns 404. A 404 or any other unrecognized response is not evidence that no sign-ins are active.
+
+`POST` and `GET /drain/sign-ins` return HTTP 200 with `{"activeSignIns":0,"earliestExpiryAt":null,"fence":{"id":"<UUID>","expiresAt":1790000000000}}`. The count and expiry cover admitted sign-ins only, not passive links, status polls or background credential maintenance. `earliestExpiryAt` is an epoch-millisecond deadline hint, not authority to restart: an admitted exchange stays counted until it settles, including persistence. Confirm `activeSignIns` is zero while the same fence is still present and unexpired. These controls do not stop the process or alter the generation hold.
+
+On abandonment, send `DELETE /drain/sign-ins` with the same JSON body. It returns the aggregate with `fence: null` if released or already absent, and 409 if another live owner holds it. All methods require the same actual loopback, no forwarding headers, no Origin, and configured API-key checks as `/drain`. POST/DELETE use the same 1 KiB body limit and two-second read deadline. Successful responses are not cached. The fence and sign-in state are not transferred to a replacement process.
 
 ## Graceful shutdown
 
@@ -1477,7 +1480,7 @@ Meridian can tell other programs when something happens. Targets are re-read for
 - **Webhooks** are edited on `/settings` -> **Event Hooks** (saved as `hooks.webhooks` in `settings.json`), or one more is given with `MERIDIAN_HOOK_URL`.
 - **Commands** are local operator configuration only: `hooks.commands` in `settings.json`, edited on the machine, or `MERIDIAN_HOOK_COMMAND`. No HTTP request can create, edit, enable or remove one (a request naming `commands` is refused with 403; one that omits them keeps them), and `/settings` lists them read-only as `command #<n>` (their position in `hooks.commands`) or `command MERIDIAN_HOOK_COMMAND`.
 - A command runs only for the events Meridian raises itself as a ChatGPT browser sign-in opens and closes its redirect listener (`oauth.callback.listening`, `oauth.callback.closed`). It never runs for `hooks.test`, so **Send test event** reaches webhooks only.
-- The hook settings routes answer only a management client: one of Meridian's own pages (or a client without an `Origin`), and either `MERIDIAN_API_KEY` when one is configured or, without a key, a request from Meridian's own machine to its loopback address (`http://127.0.0.1:<port>`, not through a reverse proxy: a request carrying `Forwarded`, `X-Forwarded-For` or `X-Real-IP`, or a `Host` other than exactly `localhost`, `127.x.y.z` or `[::1]` with an optional port, is refused). A reverse proxy on the same machine that strips its forwarding headers and rewrites `Host` to a loopback address cannot be told apart from a local client, so do not configure one that way in front of an instance without `MERIDIAN_API_KEY`. Elsewhere `/settings` shows why the card is unavailable.
+- The hook settings routes answer only a management client: one of Meridian's own pages (or a client without an `Origin`), and either `MERIDIAN_API_KEY` when one is configured or, without a key, a request from Meridian's own machine to its loopback address (`http://127.0.0.1:<port>`). When no API key is configured, requests carrying [forwarding headers](#restarting-when-idle) or a `Host` other than exactly `localhost`, `127.x.y.z` or `[::1]` with an optional port are refused. A reverse proxy on the same machine that strips its forwarding headers and rewrites `Host` to a loopback address cannot be told apart from a local client, so do not configure one that way in front of an instance without `MERIDIAN_API_KEY`. Elsewhere `/settings` shows why the card is unavailable.
 
 | Target | Delivery |
 | --- | --- |
