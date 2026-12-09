@@ -1,6 +1,6 @@
 import { LRUMap } from "../utils/lruMap"
-import { authLifecycleLoggedOut, observeCredentialInBackground, type AuthLifecycleRecord } from "./authLifecycle"
-import type { ClaudeAuthStatus } from "./models"
+import { applyObservation, authLifecycleFor, authLifecycleLoggedOut, observeCredentialInBackground, type AuthLifecycleRecord, type UnauthedReason } from "./authLifecycle"
+import { AUTH_STATUS_CACHE_TTL_MS, AUTH_STATUS_SPAWN_TIMEOUT_MS, type ClaudeAuthStatus } from "./models"
 import { peekSuccessfulOAuthUsage } from "./oauthUsage"
 import type { ResolvedProfile } from "./profiles"
 import { createPlatformCredentialStore, readStoredCredentialSnapshot, type CredentialStore, type StoredCredentialPresence, type StoredCredentialSnapshot } from "./tokenRefresh"
@@ -36,7 +36,10 @@ export function profileLoginState(input: {
 }
 
 const PROFILE_AUTH_FRESHNESS_MS = 5 * 60_000
-const PENDING_CLI_POSITIVE_MAX_AGE_MS = 195_000
+/** The success TTL, up to one 45 s auth keepalive tick, and the check's own deadline. */
+const PENDING_CLI_POSITIVE_MAX_AGE_MS = AUTH_STATUS_CACHE_TTL_MS + 45_000 + AUTH_STATUS_SPAWN_TIMEOUT_MS
+/** macOS: five minutes past the TTL, when the failed re-check of the answer is first due. */
+const FAILED_CLI_POSITIVE_MAX_AGE_MS = AUTH_STATUS_CACHE_TTL_MS + PROFILE_AUTH_FRESHNESS_MS
 
 function recentProfileAuth(at: number, now: number, maxAge = PROFILE_AUTH_FRESHNESS_MS): boolean {
   return at > 0 && at <= now && now - at < maxAge
@@ -89,7 +92,7 @@ export class ClaudeProfileDisplayAuth {
 
     if (check.revalidating && refreshRejected) return state
     const maxCliAge = check.isFailure
-      ? (allowMacosFailureFallback ? PROFILE_AUTH_FRESHNESS_MS : 0)
+      ? (allowMacosFailureFallback ? FAILED_CLI_POSITIVE_MAX_AGE_MS : 0)
       : (check.revalidating ? PENDING_CLI_POSITIVE_MAX_AGE_MS : 0)
     const previousExpiry = previous?.stored.accessTokenExpiresAt
     if (cliLoggedIn === true && previous && !previous.invalidated && !credentialChanged && !accessExpired &&
@@ -127,6 +130,38 @@ export function storedLoginLoggedOut(
 ): boolean {
   if (!stored || stored.presence === "unknown") return false
   return authLifecycleLoggedOut(record, stored.accessTokenExpiresAt, now)
+}
+
+export async function liveOwnClaudeCredential(store: CredentialStore, now = Date.now()): Promise<boolean> {
+  const stored = await readStoredCredentialSnapshot(store, "authoritative")
+  if (stored.presence !== "present" || !stored.refreshTokenId) return false
+  const previous = authLifecycleFor(store.refreshKey)
+  // Reconcile an out-of-band sign-in without waiting for /profiles/list to persist it.
+  const record = previous?.refreshTokenId && previous.refreshTokenId !== stored.refreshTokenId
+    ? applyObservation(previous, { ...stored, at: now }).record : previous
+  return !storedLoginLoggedOut(record, stored, now)
+}
+
+export interface DeadClaudeLogin {
+  readonly reason: UnauthedReason
+  /** When authentication was first found failing, when the login history knows. */
+  readonly since?: number
+}
+
+/**
+ * Whether a profile's own login provably cannot authenticate: the stored
+ * credential carries no access token, or the login history recorded a refused
+ * refresh whose access token has since run out. Evidence only, no
+ * `claude auth status`, so /health can ask it of every profile on every poll.
+ * An unreadable store proves nothing and answers null.
+ */
+export async function deadClaudeLogin(store: CredentialStore, now = Date.now()): Promise<DeadClaudeLogin | null> {
+  const stored = await readStoredCredentialSnapshot(store)
+  if (stored.presence === "unknown") return null
+  const record = observeCredentialInBackground(store.refreshKey, stored)
+  if (stored.presence === "present" && !storedLoginLoggedOut(record, stored, now)) return null
+  const reason = stored.presence === "absent" ? "credentials_cleared" : record?.unauthedReason ?? "refresh_rejected"
+  return record?.firstUnauthedAt ? { reason, since: record.firstUnauthedAt } : { reason }
 }
 
 /**

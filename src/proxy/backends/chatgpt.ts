@@ -496,6 +496,12 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
       // A seat whose plan is spent outright has nothing left to keep, so its
       // credits serve as its policy says. A warm is not held back.
       const benched = new Map(exhaustion.snapshot().map(mark => [mark.id, mark.reason]))
+      if ([...benched.values()].includes("requires_reauth")) {
+        // A local credential's 401 is not evidence against the injected bearer replacing it.
+        for (const seat of source.seats(model)) {
+          if (seat.injected && benched.get(seat.id) === "requires_reauth") benched.delete(seat.id)
+        }
+      }
       const planTier: string[] = []
       const immediate: string[] = []
       const reserve: string[] = []
@@ -690,6 +696,12 @@ export function createChatGptBackend<Ctx>(options: ChatGptBackendOptions<Ctx>): 
             return new Response(sniffed.body, { status: upstream.status, headers: headersOut })
           }
 
+          if (failureKind === "requires_reauth" && credential.account.injectedGeneration) {
+            await source.rejectInjected?.(seat, credential.account.injectedGeneration)
+            reasons.add("requires_reauth")
+            void sniffed.body.cancel().catch(() => undefined)
+            break
+          }
           if (failureKind === "requires_reauth" && !retriedAuth) {
             // Re-read once: the owner may have rotated this token after we read it.
             const fresh = await source.credentials(seat, { model, reread: true, spendCredits: onCredits })

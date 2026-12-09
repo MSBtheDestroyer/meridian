@@ -3,6 +3,7 @@ import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, renameSync, 
 import { isAbsolute, resolve } from "node:path"
 import { createRequire } from "node:module"
 import { buildStore, certifyBuild, type BuildManifest } from "../src/proxy/buildArtifacts"
+import { NO_DEADLINE } from "../src/proxy/buildFingerprint"
 import { BuildProvenanceError, snapshotSource } from "../src/proxy/buildSnapshot"
 
 const root = resolve(import.meta.dir, "..")
@@ -47,13 +48,13 @@ function buildMacosCredentialInspector(): void {
 function build(identity?: BuildManifest["build"]): void {
   const common = ["--target", "node", "--splitting", "--external", "@anthropic-ai/claude-agent-sdk", "--external", "jsonc-parser", "--entry-naming", "[name].js"]
   run("bun", ["build", "bin/cli.ts", "bin/session-bookkeeping.ts", "src/proxy/server.ts", "plugin/meridian-v2.ts", "--outdir", "dist", ...common, "--external", "libsql", ...(identity ? ["--define", `MERIDIAN_ARTIFACT_IDENTITY=${JSON.stringify(identity)}`] : [])])
-  run("bun", ["build", "src/proxy/buildObservationWorker.ts", "--outdir", "dist", ...common])
+  run("bun", ["build", "src/proxy/buildObservationWorker.ts", "src/proxy/session/storeWriterWorker.ts", "--outdir", "dist", ...common])
   run("bun", ["build", "plugin/meridian/index.js", "--outdir", "dist/meridian", ...common])
   run("bun", ["build", "plugin/meridian-v2/index.js", "--outdir", "dist/meridian-v2", ...common])
   run("node", ["scripts/package-opencode-plugins.mjs"])
   run("node", [createRequire(import.meta.url).resolve("typescript/bin/tsc"), "-p", "tsconfig.build.json"])
   run("node", ["scripts/fix-bun-exports.mjs"])
-  for (const entry of ["cli.js", "server.js", "buildObservationWorker.js", "meridian-v2.js", "meridian/index.js", "meridian-v2/index.js"]) run("node", ["--check", `dist/${entry}`])
+  for (const entry of ["cli.js", "server.js", "buildObservationWorker.js", "storeWriterWorker.js", "meridian-v2.js", "meridian/index.js", "meridian-v2/index.js"]) run("node", ["--check", `dist/${entry}`])
   if (!existsSync(resolve(root, "dist/proxy/server.d.ts"))) throw new BuildProvenanceError("gate")
   buildMacosCredentialInspector()
 }
@@ -61,8 +62,8 @@ function build(identity?: BuildManifest["build"]): void {
 export function canCertifyBuild(directory: string): boolean {
   if (!existsSync(resolve(directory, ".git"))) return false
   try {
-    buildStore(directory)
-    snapshotSource(directory)
+    buildStore(directory, NO_DEADLINE)
+    snapshotSource(directory, NO_DEADLINE)
     return true
   } catch (error) {
     if (error instanceof BuildProvenanceError && error.reason === "git") return false

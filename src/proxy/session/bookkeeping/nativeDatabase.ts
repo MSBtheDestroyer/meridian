@@ -1,12 +1,48 @@
 import { createRequire } from "node:module"
+import { existsSync } from "node:fs"
 import type { DatabaseSync, StatementSync } from "node:sqlite"
 import type { Database as BunDatabase, Statement as BunStatement } from "bun:sqlite"
 import { BookkeepingMaintenanceRequiredError } from "./storagePaths"
 import type { SqlValue } from "./types"
 
 const nativeRequire = createRequire(import.meta.url)
+
+/**
+ * Apple's /usr/lib/libsqlite3.dylib, which Bun loads on macOS, is 3.51.0 on
+ * macOS 26 and lacks the WAL-reset fix, so bookkeeping refused to open there.
+ * Select Homebrew's SQLite instead, before this module's first open: Bun loads
+ * the library inside setCustomSQLite, refuses a different one once any database
+ * is open, and keeps a path it failed to load, so a failure selects Apple's
+ * again and the qualification below decides as before. Node and Bun on Linux
+ * carry their own SQLite.
+ */
+export const HOMEBREW_SQLITE_PATHS = ["/opt/homebrew/opt/sqlite/lib/libsqlite3.dylib", "/usr/local/opt/sqlite/lib/libsqlite3.dylib"]
+
+export function selectBunSqliteLibrary(
+  select: (path: string) => unknown,
+  exists: (path: string) => boolean = existsSync,
+  paths: readonly string[] = HOMEBREW_SQLITE_PATHS,
+): string | null {
+  const path = paths.find(exists)
+  if (!path) return null
+  try {
+    select(path)
+    return path
+  } catch {
+    try { select("/usr/lib/libsqlite3.dylib") } catch { /* already loaded: the library that opened first stays */ }
+    return null
+  }
+}
+
+if (process.versions.bun && process.platform === "darwin") {
+  const { Database } = nativeRequire("bun:sqlite") as typeof import("bun:sqlite")
+  selectBunSqliteLibrary(path => Database.setCustomSQLite(path))
+}
+
 type EngineInfo = Readonly<{ version: string; sourceId: string }>
-type Statement = StatementSync | BunStatement
+export type NativeDriver = DatabaseSync | BunDatabase
+export type NativeDriverStatement = StatementSync | BunStatement
+type Statement = NativeDriverStatement
 type OpenOptions = { readonly?: boolean }
 let qualifiedEngine: EngineInfo | undefined
 
@@ -19,18 +55,26 @@ export function hasWalResetFix(version: string): boolean {
     || (minor === 50 && patch >= 7) || (minor === 44 && patch >= 6))
 }
 
-function openDriver(filename: string, options?: OpenOptions): DatabaseSync | BunDatabase {
+/** The runtime's own SQLite (bun:sqlite or node:sqlite), opened without qualifying its engine. */
+export function openDriver(filename: string, options?: OpenOptions): NativeDriver {
   if (process.versions.bun) {
     const { Database, constants } = nativeRequire("bun:sqlite") as typeof import("bun:sqlite")
     const access = options?.readonly ? constants.SQLITE_OPEN_READONLY
       : constants.SQLITE_OPEN_READWRITE | constants.SQLITE_OPEN_CREATE
-    return new Database(filename, access | constants.SQLITE_OPEN_URI)
+    return checkpointsWithFullFsync(new Database(filename, access | constants.SQLITE_OPEN_URI))
   }
   const { DatabaseSync } = nativeRequire("node:sqlite") as typeof import("node:sqlite")
-  return new DatabaseSync(filename, { readOnly: options?.readonly })
+  return checkpointsWithFullFsync(new DatabaseSync(filename, { readOnly: options?.readonly }))
 }
 
-function closeDriver(driver: DatabaseSync | BunDatabase): void {
+/** Apple's SQLite syncs checkpoints with F_FULLFSYNC by default; Homebrew's and Node's do not. */
+function checkpointsWithFullFsync<T extends NativeDriver>(driver: T): T {
+  driver.exec("PRAGMA checkpoint_fullfsync = ON")
+  return driver
+}
+
+/** Under Bun every statement must be finalized first, or this throws. */
+export function closeDriver(driver: NativeDriver): void {
   if ("isTransaction" in driver) driver.close()
   else driver.close(true)
 }

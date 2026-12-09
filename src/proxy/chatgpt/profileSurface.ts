@@ -20,6 +20,7 @@ import { authLifecycleFor, type AuthLifecycleRecord } from "../authLifecycle"
 import type { CodexUsageResponse } from "../codex/types"
 import type { LimitDiagnosis } from "../limitDetection"
 import type { SpentRecord } from "../profileHealth"
+import type { ChatGptCatalogEntry } from "../profileCatalog"
 import { profileLoginState } from "../profileLoginState"
 import {
   CHATGPT_PROFILE_TYPE,
@@ -149,7 +150,7 @@ export function createChatGptProfileSurface(deps: ChatGptProfileSurfaceDeps) {
     (deps.usage()?.entries ?? []).map(entry => [entry.id, entry.plan?.slug ?? null]),
   )
 
-  const profiles = (): ChatGptProfile[] => chatGptProfiles(deps.source.seats(), {
+  const profiles = (seats = deps.source.seats()): ChatGptProfile[] => chatGptProfiles(seats, {
     reserved: deps.reserved(),
     names: deps.names(),
     planTypes: planTypes(),
@@ -157,6 +158,7 @@ export function createChatGptProfileSurface(deps: ChatGptProfileSurfaceDeps) {
   })
 
   const loginFor = (profile: ChatGptProfile) => {
+    if (profile.injected) return { tokenState: "ok" as const, lifecycle: undefined, state: "authenticated" as const }
     const reading = deps.usage()?.entries.find(entry => entry.id === profile.seat)
     // A seat's login history holds only the sign-ins Meridian performed; its
     // renewals live in its credential store, and its logouts are its token state.
@@ -247,6 +249,18 @@ export function createChatGptProfileSurface(deps: ChatGptProfileSurfaceDeps) {
 
   return {
     profiles,
+    catalogEntries(): ChatGptCatalogEntry[] {
+      const seats = deps.source.seats()
+      const accountIds = new Map(seats.map(seat => [seat.id, seat.accountId]))
+      return profiles(seats).filter(profile => !profile.injected).map(profile => ({
+        name: profile.id,
+        accountUserId: profile.seat,
+        accountId: accountIds.get(profile.seat) ?? undefined,
+        email: profile.email ?? undefined,
+        planLabel: profile.planLabel ?? undefined,
+        aliases: profile.aliases.length ? profile.aliases : undefined,
+      }))
+    },
     resolve: (idOrSeat: string | null | undefined) => findChatGptProfile(profiles(), idOrSeat),
     loginState(idOrSeat: string) {
       const profile = findChatGptProfile(profiles(), idOrSeat)
@@ -353,6 +367,7 @@ export function createChatGptProfileSurface(deps: ChatGptProfileSurfaceDeps) {
         const { tokenState, lifecycle, state } = loginFor(profile)
         const signIn = seatSignIn(lifecycle, profile)
         const owner = chatGptOwner(deps.source.mode, profile.storeIndex)
+        if (profile.injected && !deps.source.connectAccount) owner.webSignIn = false
         const ahead = profile.id === activeId ? paidAhead(list, profile) : []
         return {
           id: profile.id,
@@ -380,8 +395,10 @@ export function createChatGptProfileSurface(deps: ChatGptProfileSurfaceDeps) {
           freeSeatDeferred: ahead.length > 0
             ? { servedFirstBy: ahead.map(other => other.id), freeSeatOrder }
             : null,
-          loginState: state,
-          loggedIn: state === "authenticated" ? true : state === "needs_login" ? false : null,
+          credentialSource: profile.injected ? "injected" as const : tokenState === "no_token" || tokenState === "unknown" ? null : "own" as const,
+          ...(profile.injected ? { injectedExpiresAt: profile.accessTokenExpiresAt, injectedSource: profile.injected.source } : {}),
+          loginState: profile.injected ? "needs_login" as const : state,
+          loggedIn: !profile.injected && (state === "authenticated" ? true : state === "needs_login" ? false : null),
           tokenState,
           unavailable: profile.unavailable,
           resets: chatGptResetsView(reading?.resetCredits),
@@ -394,7 +411,7 @@ export function createChatGptProfileSurface(deps: ChatGptProfileSurfaceDeps) {
           renewalRetryAt: profile.renewalRetryAt,
           // Meridian renews only the seats in its own store, so a followed
           // seat has neither an interval nor a history.
-          renewalHours: owner.mode === "owned" ? deps.renewalHours?.(profile.seat) ?? null : null,
+          renewalHours: !profile.injected && owner.mode === "owned" ? deps.renewalHours?.(profile.seat) ?? null : null,
           renewals: profile.renewals,
           authProvenance: "live" as const,
           // The fields a Claude profile reports about its login. A seat's
@@ -402,7 +419,7 @@ export function createChatGptProfileSurface(deps: ChatGptProfileSurfaceDeps) {
           refreshTokenExpiresAt: null,
           daysUntilRenewal: null,
           renewalRequiredSoon: false,
-          accessTokenExpiresAt: profile.accessTokenExpiresAt,
+          accessTokenExpiresAt: profile.injected ? null : profile.accessTokenExpiresAt,
           authObtainedAt: signIn.at,
           authObtainedVia: signIn.via,
           lastRefreshAt: lastSeatRenewalAt(profile),
