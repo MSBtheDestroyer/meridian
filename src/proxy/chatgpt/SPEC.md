@@ -94,7 +94,7 @@ Code: `src/proxy/chatgpt/` (incl. `migrate/`), `src/proxy/codex/`,
   twice. After a confirmed redemption, by any route, the seat's cached usage is
   dropped, its quota bench and its last response's windows are lifted, and its
   usage is read again once any read already running has finished.
-  Every confirmed redemption, scheduled or from the seat's card, appends `reset_redeemed` to `/profiles/events`, so a supervisor can retire what it asked about that reset.
+  Every confirmed redemption, scheduled, from the seat's card or through `POST /v1/usage/quota/reset`, appends `reset_redeemed` to `/profiles/events`, so a supervisor can retire what it asked about that reset.
   - **A redemption starts the binding window again; it does not keep the renewal date.** The seat renews a full window after the redemption, or after its next request. Desktop's reset ledger, joined with its plan on 2026-12-01, shows it: two seats renew exactly 7 days and 2 seconds after their redemptions, and no seat renews sooner than 7 days after its last one. A reset spent as the window runs out throws away none of the window's quota; one spent earlier gives back only what was used, while the renewal moves out by up to a full window.
 - **Auto-redeem spends a reset as late as it can** (`resetPolicy.ts`, pure;
   `resetScheduler.ts`, a one-minute tick started by `startProxyServer` on an

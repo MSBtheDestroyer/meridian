@@ -2351,12 +2351,21 @@ describe("a seat's reset credits on the quota routes", () => {
       expect((await proxy.app.fetch(responses(LUNA))).status).toBe(429)
       expect(upstreamCalls).toHaveLength(1)
 
+      type Events = { events: Array<{ kind: string; profile: string; provider?: string; reset?: Record<string, unknown> }> }
+      const resetEvents = async () => ((await (await proxy.app.fetch(new Request("http://localhost/profiles/events"))).json()) as Events).events.filter(e => e.kind.startsWith("reset_"))
+      expect(await resetEvents()).toEqual([])
+
       const request = { profile: before.id, grantId: soon, requestId: "portal-reset-1" }
       const answer = await reset(proxy.app, request)
       expect(answer.status).toBe(200)
       expect(await answer.json()).toEqual({ ...request, result: "reset", reason: null, resetsLeft: 1, cleared: ["five_hour", "seven_day"], weeklyResetsAt: null, cooldownUntil: null, replayed: false })
       expect(consumed).toHaveLength(1)
       expect(consumed[0]).toMatchObject({ credit_id: "RateLimitResetCredit_soon", authorization: `Bearer ${jwt(0)}` })
+      expect(await resetEvents()).toEqual([expect.objectContaining({
+        kind: "reset_redeemed", provider: "chatgpt", profile: before.id,
+        reset: expect.objectContaining({ creditKey: expect.any(String), trigger: "manual", earliestRedeemAt: null, outcome: "redeemed", error: null }),
+      })])
+      expect(JSON.stringify(await resetEvents())).not.toContain("RateLimitResetCredit_soon")
 
       respond = () => completed()
       expect((await proxy.app.fetch(responses(LUNA))).status).toBe(200)
@@ -2371,6 +2380,7 @@ describe("a seat's reset credits on the quota routes", () => {
       expect(conflict.status).toBe(409)
       expect(await conflict.json()).toMatchObject({ code: "request_id_conflict" })
       expect(consumed).toHaveLength(1)
+      expect((await resetEvents()).map(e => e.kind)).toEqual(["reset_redeemed"])
 
       const unknown = await reset(proxy.app, { ...request, profile: "nobody", requestId: "portal-reset-2" })
       expect(unknown.status).toBe(404)

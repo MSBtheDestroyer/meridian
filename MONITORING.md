@@ -258,7 +258,7 @@ changed: another reset, trigger, or a time that moved an hour or more),
 and `reset: {creditKey, expiresAt, trigger, earliestRedeemAt, outcome,
 error}`. A refusal ChatGPT counted no reset applicable for is reported only
 when no later try fits before the reset expires.
-A redemption from the seat's card appends `reset_redeemed` too, with `trigger: "manual"` and `earliestRedeemAt: null`; a refused or failed one from the card appends no event.
+A redemption from the seat's card or through `POST /v1/usage/quota/reset` appends `reset_redeemed` too, with `trigger: "manual"` and `earliestRedeemAt: null`; a refused or failed one from either appends no event, and a replayed `requestId` appends nothing again.
 
 
 ## Reading Token and Cache Metrics

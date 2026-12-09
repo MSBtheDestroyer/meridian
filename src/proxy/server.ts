@@ -15022,6 +15022,7 @@ function createProxyServerWithAuthOwner(config: Partial<ProxyConfig>, authOwner:
         return seatResetThrew()
       }
       if (result.kind === "redeemed") {
+        appendResetEvent({ kind: "reset_redeemed", seat: seat.seat, creditKey: result.creditKey, expiresAt: result.expiresAt, trigger: "manual", earliestRedeemAt: null, outcome: "redeemed", error: null })
         await afterChatGptReset(seat.id, seat.seat)
       } else if (result.kind === "failed" && result.indeterminate) {
         forgetCodexUsage(seat.seat)
