@@ -9,6 +9,7 @@ import { createOwnedCredentialStore } from "./modelsMock"
 import type { ProfileConfig } from "../proxy/profiles"
 import { managedClaudeSdkChild } from "./managedClaudeSdkChild"
 import { updateAdapterFeatures } from "../proxy/sdkFeatures"
+import { ensureTokenRouteSecret, TOKEN_ROUTE_SECRET_HEADER } from "../proxy/tokenRouteSecret"
 
 const tokens = await import("../proxy/tokenRefresh")
 const { noteAuthLogin, noteRefreshRejected, settleAuthLifecycleWrites } = await import("../proxy/authLifecycle")
@@ -190,7 +191,7 @@ test("a second 401 does not renew or launch a third time", async () => {
 
 async function pushInjected(accessToken: string, expiresAt: number): Promise<Response> {
   return proxy.app.fetch(new Request("http://localhost/profiles/injected-tokens", {
-    method: "POST", headers: { host: "localhost", "content-type": "application/json" },
+    method: "POST", headers: { host: "localhost", "content-type": "application/json", [TOKEN_ROUTE_SECRET_HEADER]: ensureTokenRouteSecret() },
     body: JSON.stringify({ version: 1, generatedAt: new Date().toISOString(), source: "synthetic-master", chatgpt: [],
       claude: [{ id: "fixture-profile", accessToken, expiresAt }] }),
   }), { incoming: { socket: { remoteAddress: "127.0.0.1" } } })
